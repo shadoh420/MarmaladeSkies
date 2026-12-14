@@ -1,0 +1,9 @@
+*.dll
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+.vs/
+Release/
+Debug/
