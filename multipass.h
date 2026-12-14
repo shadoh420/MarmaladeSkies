@@ -8,6 +8,17 @@ static bool parseToyMap(const std::string& text, ShaderEntry& entry) {
 	while (std::getline(lines, line)) {
 		std::istringstream row(line.substr(0, line.find('#')));
 		if (!(row >> key)) continue;
+		if (key == "world") {
+			if (entry.worldSky || !(row >> entry.elevation) || row >> extra ||
+				!_finite(entry.elevation) || fabsf(entry.elevation) >= 90) return false;
+			entry.worldSky = true;
+			continue;
+		}
+		if (key == "refresh") {
+			if (entry.updateHz || !(row >> entry.updateHz) || row >> extra ||
+				entry.updateHz < 1 || entry.updateHz > 240) return false;
+			continue;
+		}
 		if (key == "size") {
 			if (entry.width || !(row >> entry.width >> entry.height) || row >> extra ||
 				entry.width < 1 || entry.height < 1 || entry.width > 2048 || entry.height > 2048)
@@ -58,7 +69,20 @@ static bool loadToyFolder(const std::string& path, const std::string& name) {
 		print("MarmaladeSkies: multipass unavailable for %s", name.c_str());
 		return false;
 	}
-	const std::string common = toySource(path + "\\Common.txt");
+	std::string common = toySource(path + "\\Common.txt");
+	if (entry.worldSky) {
+		// A local adapter can change the source camera and preset defaults while
+		// leaving the original tabs intact. Only expand this one literal include.
+		std::string adapter = toySource(path + "\\Sky.glsl");
+		const std::string marker = "#include \"Common.txt\"";
+		size_t pos = adapter.find(marker);
+		if (pos == std::string::npos || adapter.find(marker, pos + marker.size()) != std::string::npos) {
+			print("MarmaladeSkies: expected one Common.txt include in %s/Sky.glsl", name.c_str());
+			return false;
+		}
+		adapter.replace(pos, marker.size(), "\n#line 1 1\n" + common + "\n#line 1 3\n");
+		common = SKY_RAY_SRC + adapter;
+	}
 	const std::string header = std::string("#version 420 compatibility\n") + SHADERTOY_UNIFORMS +
 		"uniform sampler2D iChannel1, iChannel2, iChannel3;\n"
 		"uniform float iFrameRate;\n#line 1 1\n" + common + "\n#line 1 2\n";
@@ -119,6 +143,8 @@ struct ToyTarget {
 struct ToyTargets {
 	ToyTarget slots[5]; // A..D and one scratch surface, also used for Image
 	GLuint idle;
+	float axis[3];
+	double sinceUpdate;
 };
 static ToyTargets gToyTargets[2] = {};
 
@@ -180,9 +206,31 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 		return false;
 	}
 	if (frame < 0) return false;
+	ToyTarget& scratch = targets.slots[4];
+	if (frame == 0 && sh.worldSky) {
+		// Freeze yaw once. Ignore the player's initial pitch, roll and zoom.
+		float x = fwd[0], y = fwd[1];
+		if (x*x + y*y < 1e-10f) { x = -right[1]; y = right[0]; }
+		if (x*x + y*y < 1e-10f) y = 1;
+		const float tilt = sh.elevation * 0.01745329252f;
+		const float scale = cosf(tilt) / sqrtf(x*x + y*y);
+		targets.axis[0] = x * scale;
+		targets.axis[1] = y * scale;
+		targets.axis[2] = sinf(tilt);
+	}
+	const float* axis = sh.worldSky ? targets.axis : NULL;
+	if (sh.updateHz && frame > 0) {
+		targets.sinceUpdate += dt;
+		if (targets.sinceUpdate < 1.0 / sh.updateHz) {
+			// A camera turn still needs a fresh projection on every game frame.
+			drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze, axis);
+			return false; // keep the graph's iFrame and feedback unchanged
+		}
+		dt = (float)targets.sinceUpdate;
+		targets.sinceUpdate = 0;
+	}
 	glViewport(0, 0, sh.width, sh.height);
 	glDisable(GL_BLEND);
-	ToyTarget& scratch = targets.slots[4];
 	for (const auto& pass : sh.passes) {
 		glfn.glBindFramebuffer(GL_FRAMEBUFFER, scratch.fbo);
 		// A fragment discarded by a pass must not expose the previous scratch owner.
@@ -205,6 +253,6 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 	}
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 	glViewport(vp[0], vp[1], vp[2], vp[3]);
-	drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze);
+	drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze, axis);
 	return true;
 }

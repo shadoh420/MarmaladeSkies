@@ -324,6 +324,17 @@ static const char* SHADERTOY_FOOTER_SRC =
 "    gl_FragColor = vec4(_msOut.rgb, uAlpha);\n"
 "}\n";
 
+// Use the same angular warp in both directions. Concentrate texels near the
+// selected heading without cropping the sides or repeating the center behind us.
+#define SKY_WARP "const vec2 skyScale = vec2(2.25, 4.5);\n" \
+                 "const float skyRange = atan(2.25 * 3.141592654);\n"
+static const char* SKY_RAY_SRC =
+SKY_WARP
+"vec3 msSkyRay(vec2 uv) {\n"
+"    vec2 a = tan((2.0 * uv - 1.0) * skyRange) / skyScale;\n"
+"    return vec3(sin(a.x)*cos(a.y), sin(a.y), -cos(a.x)*cos(a.y));\n"
+"}\n";
+
 // Projects a 2D HDR feedback or 2D Shadertoy FBO onto the 3D sky with conformal
 // stereographic dome, seamless mirrored kaleidoscope cube, or screen-space projection
 // + optional ACES tonemapping (HDR only) + horizon fog blend.
@@ -331,6 +342,8 @@ static const char* PROJECT_SHADER_SRC =
 "#version 120\n"
 "uniform sampler2D uTex;\n"
 "uniform int uProjection;\n"
+"uniform vec3 uSkyAxis;\n"
+SKY_WARP
 "uniform int uHdr;\n"
 "uniform float uAlpha;\n"
 "uniform vec3 uHazeColor;\n"
@@ -361,6 +374,13 @@ static const char* PROJECT_SHADER_SRC =
 "            if (d.z < 0.0) uv.y = 1.0 - uv.y;\n"
 "        }\n"
 "        uv = clamp(uv, 0.002, 0.998);\n"
+"    } else if (uProjection == 3) {\n"
+"        vec3 right = normalize(vec3(uSkyAxis.y, -uSkyAxis.x, 0.0));\n"
+"        vec3 up = cross(right, uSkyAxis);\n"
+"        vec2 horizontal = vec2(dot(d, uSkyAxis), dot(d, right));\n"
+"        float yaw = dot(horizontal,horizontal) < 1e-12 ? 0.0 : atan(horizontal.y, horizontal.x);\n"
+"        vec2 a = vec2(yaw, asin(clamp(dot(d, up), -1.0, 1.0)));\n"
+"        uv = 0.5 + 0.5 * atan(skyScale * a) / skyRange;\n"
 "    }\n"
 "    vec3 col = texture2D(uTex, uv).rgb;\n"
 "    if (uHdr != 0) col = aces(col);\n"
@@ -370,6 +390,8 @@ static const char* PROJECT_SHADER_SRC =
 "    }\n"
 "    gl_FragColor = vec4(col, uAlpha);\n"
 "}\n";
+
+#undef SKY_WARP
 
 // Built-in fallback shader used if plugins\MarmaladeSkies\ has no .frag files.
 static const char* FALLBACK_SKY_SRC =
@@ -423,6 +445,9 @@ struct ShaderEntry : ShaderProgram {
 	bool project2D;
 	std::vector<ToyPass> passes; // empty for ordinary .frag files
 	int width, height;
+	bool worldSky;
+	float elevation;
+	int updateHz;
 };
 
 static AudioCapture gAudio;
@@ -460,6 +485,7 @@ static GLuint gProjectProg = 0;
 static GLint gProjLocTex = -1, gProjLocMode = -1, gProjLocHdr = -1, gProjLocAlpha = -1;
 static GLint gProjLocHaze = -1, gProjLocHorizon = -1;
 static GLint gProjLocFwd = -1, gProjLocRight = -1, gProjLocUp = -1;
+static GLint gProjLocAxis = -1;
 
 // High-range OpenGL texture IDs ("MS" = 0x4D53xxxx).
 // Tribes 1.40 assigns its own low texture IDs without calling glGenTextures(), so using
@@ -1068,6 +1094,7 @@ static bool ensureGLReady() {
 		if (gProjectProg) {
 			gProjLocTex = glfn.glGetUniformLocation(gProjectProg, "uTex");
 			gProjLocMode = glfn.glGetUniformLocation(gProjectProg, "uProjection");
+			gProjLocAxis = glfn.glGetUniformLocation(gProjectProg, "uSkyAxis");
 			gProjLocHdr = glfn.glGetUniformLocation(gProjectProg, "uHdr");
 			gProjLocAlpha = glfn.glGetUniformLocation(gProjectProg, "uAlpha");
 			gProjLocHaze = glfn.glGetUniformLocation(gProjectProg, "uHazeColor");
@@ -1184,14 +1211,16 @@ static void bindShaderUniforms(const ShaderProgram& sh, int frame, float dt, flo
 }
 
 static void drawProjectedTexture(GLuint texId, bool useHdrTonemap, float alphaVal, bool forceBlend,
-	const float camFwd[3], const float camRight[3], const float camUp[3], const float haze[3]) {
+	const float camFwd[3], const float camRight[3], const float camUp[3], const float haze[3],
+	const float* axis = NULL) {
 	if (!gProjectProg) return;
 	setBlendState(alphaVal, forceBlend);
 	glfn.glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, texId);
 	glfn.glUseProgram(gProjectProg);
 	if (gProjLocTex >= 0) glfn.glUniform1i(gProjLocTex, 0);
-	if (gProjLocMode >= 0) glfn.glUniform1i(gProjLocMode, gProjection);
+	if (gProjLocMode >= 0) glfn.glUniform1i(gProjLocMode, axis ? 3 : gProjection);
+	if (axis && gProjLocAxis >= 0) glfn.glUniform3f(gProjLocAxis, axis[0], axis[1], axis[2]);
 	if (gProjLocHdr >= 0) glfn.glUniform1i(gProjLocHdr, useHdrTonemap ? 1 : 0);
 	if (gProjLocAlpha >= 0) glfn.glUniform1f(gProjLocAlpha, alphaVal);
 	if (gProjLocHaze >= 0) glfn.glUniform3f(gProjLocHaze, haze[0], haze[1], haze[2]);
@@ -1781,6 +1810,11 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 			snprintf(stats, sizeof(stats), "%d passes, %dx%d RGBA32F, frame %d",
 				(int)sh.passes.size(), sh.width, sh.height, gPairFrame[gActivePair]);
 			print("  Multipass: %s", stats);
+			if (sh.worldSky) {
+				const float* axis = gToyTargets[gActivePair].axis;
+				snprintf(stats, sizeof(stats), "%.3f %.3f %.3f, update cap %d Hz", axis[0], axis[1], axis[2], sh.updateHz);
+				print("  Multipass: sky axis %s", stats);
+			}
 		}
 	}
 	announceCurrentShader();

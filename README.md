@@ -94,6 +94,13 @@ Passes run in A–D order, then Image. Earlier buffers supply this frame's resul
 
 Run `MarmaladeSkies::Reload();`, then `MarmaladeSkies::SetShader("MySky");`. Use `MarmaladeSkies::SetProjection(2);` for the original screen layout or `SetProjection(0);` for the sky dome. `MarmaladeSkies::Info();` reports the pass count, render size and frame number.
 
+Two optional lines in `channels.txt` control animation and camera behavior.
+
+- `refresh 30` caps the buffer and Image passes at 30 updates per second (allowed range 1–240). The renderer projects the last complete Image every game frame. The buffer frame counter advances only on updates, and `iTimeDelta` includes the intervening time. Omit this line to update every game frame.
+- `world 16` places the center of a spherical shader 16 degrees above the horizon along your heading when it first draws. This overrides `SetProjection` for that shader. Turning and zooming use the live camera. Reselecting after a switch, reloading, or recreating the GL context sets a fresh heading. Use an elevation strictly between −90 and 90 degrees.
+
+World mode requires a shader that generates rays. Use a 2:1 surface and add `Sky.glsl` in the same folder. Include the literal line `#include "Common.txt"` once in this file. The loader substitutes the Common tab there. Adapt the shader's ray construction to call `msSkyRay(uv)` with normalized texture coordinates. It returns a unit direction with forward along −Z and up along +Y. Use the same mapping for ray prepasses and final shading.
+
 This path requires GLSL 4.20 compatibility and RGBA32F framebuffer support. Each dimension can be 1–2048 pixels. Large shaders compile on load and reload, and rendering costs depend on the chosen size. Mouse input stays idle. External images, cubemaps, video, mipmaps and per-channel sampler options are unsupported. Existing single-file shaders keep their original inputs.
 
 ## Build

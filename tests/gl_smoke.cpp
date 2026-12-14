@@ -156,6 +156,51 @@ static void checkCompositing(char* camera) {
 	gFadeSec = 0.0f;
 	switchToShader(first + 2);
 	checkPixel(camera, "projected Shadertoy", 0.50f, 0.50f, 0.75f);
+	// UV debug view isolates the mapping from animation, bloom and ray tracing.
+	const float identityCamera[9] = { 1,0,0, 0,1,0, 0,0,1 };
+	memcpy(camera + 0x74, identityCamera, sizeof(identityCamera));
+	checkPixel(camera, "screen stays centered after yaw", 0.50f, 0.50f, 0.75f);
+	gProjection = 0;
+	gHorizonBlend = 0;
+	checkPixel(camera, "level dome view samples top rim", 0.50f, 0.99f, 0.75f);
+	const float zenith[9] = { 1,0,0, 0,0,1, 0,-1,0 };
+	memcpy(camera + 0x74, zenith, sizeof(zenith));
+	checkPixel(camera, "zenith samples image center", 0.50f, 0.50f, 0.75f);
+	memcpy(camera + 0x74, identityCamera, sizeof(identityCamera));
+	gProjection = 2;
+	gHorizonBlend = 0.35f;
+	printf("Projection UV debug passed: screen center fixed, dome center at zenith.\n");
+	// Round-trip directions through the cached sky at a known camera and tilt.
+	ShaderEntry world = {};
+	world.name = "direction_debug";
+	world.worldSky = true;
+	world.elevation = 16;
+	world.width = 512;
+	world.height = 256;
+	world.updateHz = 1;
+	ToyPass direction = {};
+	direction.slot = 4;
+	direction.isShadertoy = true;
+	std::string diagnostic = SHADERTOY_HEADER_SRC + SKY_RAY_SRC +
+		"void main() { gl_FragColor = vec4(0.5 + 0.5 * msSkyRay(gl_FragCoord.xy / iResolution.xy), 1.0); }\n";
+	direction.program = linkProgram(VERTEX_SHADER_330_SRC, diagnostic.c_str(), "direction_debug");
+	require(direction.program != 0, "direction debug link");
+	populateUniforms(direction);
+	direction.locFrameRate = -1;
+	for (auto& loc : direction.locChannel) loc = -1;
+	world.passes.push_back(direction);
+	gShaders.push_back(world);
+	switchToShader((int)gShaders.size() - 1);
+	gHorizonBlend = 0;
+	checkPixel(camera, "world level", 0.5f, 0.36218f, 0.01937f);
+	const float aimed[9] = { 1,0,0, 0,0.961262f,0.275637f, 0,-0.275637f,0.961262f };
+	memcpy(camera + 0x74, aimed, sizeof(aimed));
+	checkPixel(camera, "world center at 16 degrees", 0.5f, 0.5f, 0);
+	memcpy(camera + 0x74, quarterTurn, sizeof(quarterTurn));
+	checkPixel(camera, "world quarter turn", 1, 0.5f, 0.5f);
+	require(gPairFrame[gActivePair] == 1, "camera motion advanced cached graph");
+	memcpy(camera + 0x74, identityCamera, sizeof(identityCamera));
+	gHorizonBlend = 0.35f;
 	gFadeSec = 2.0f;
 	for (int index : { 1, 5, first + 2, first, 1 }) {
 		switchToShader(index);
@@ -221,6 +266,8 @@ static void checkToy(char* camera, const char* folder) {
 	switchToShader((int)gShaders.size() - 1);
 	const auto& sh = gShaders.back();
 	for (int frame = 0; frame < 8; ++frame) {
+		// Advance the optional refresh clock without sleeping or measuring GPU time.
+		if (sh.updateHz && frame) gToyTargets[gActivePair].sinceUpdate = 1.0 / sh.updateHz;
 		renderMarmaladeSkies(camera);
 		require(gPairFrame[gActivePair] == frame + 1, "external frame");
 		if (frame > 1 && frame < 7) continue;
@@ -237,7 +284,10 @@ static void checkToy(char* camera, const char* folder) {
 			}
 			printf("frame %d %c peak RGB %g\n", frame, "ABCDI"[pass.slot], peak);
 			if (pass.slot == 1 && sh.width >= 19)
-				printf("B[13].w=%g B[14].w=%g B[17].x=%g\n", pixels[55], pixels[59], pixels[68]);
+				printf("B[13].w=%g B[14].w=%g B[17].xy=%g,%g\n", pixels[55], pixels[59], pixels[68], pixels[69]);
+			if (pass.slot == 3 && sh.width > 1)
+				printf("D upper-right metadata %g %g frame %g, sentinel %g\n",
+					pixels[pixels.size()-4], pixels[pixels.size()-3], pixels.back(), pixels[pixels.size()-5]);
 			if (frame == 7 && pass.slot == 4) require(peak > 0, "black external Image");
 		}
 	}
