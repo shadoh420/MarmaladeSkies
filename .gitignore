@@ -4,6 +4,8 @@
 *.lib
 *.pdb
 *.ilk
+Image.rgba
+Image.rgba.tmp
 .vs/
 Release/
 Debug/

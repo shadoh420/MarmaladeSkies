@@ -449,6 +449,7 @@ struct ShaderEntry : ShaderProgram {
 	GLint locSkyAxis;
 	float elevation;
 	int updateHz;
+	int loopFrames;
 };
 
 static AudioCapture gAudio;
@@ -1808,7 +1809,10 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size()) {
 		const auto& sh = gShaders[gCurrentShader];
 		if (!sh.passes.empty()) {
-			snprintf(stats, sizeof(stats), "%d passes, %dx%d RGBA32F, frame %d",
+			if (sh.loopFrames)
+				snprintf(stats, sizeof(stats), "loop %dx%d RGBA8, frame %d/%d", sh.width, sh.height,
+					gToyTargets[gActivePair].loopIndex + 1, sh.loopFrames);
+			else snprintf(stats, sizeof(stats), "%d passes, %dx%d RGBA32F, frame %d",
 				(int)sh.passes.size(), sh.width, sh.height, gPairFrame[gActivePair]);
 			print("  Multipass: %s", stats);
 			if (sh.worldSky) {

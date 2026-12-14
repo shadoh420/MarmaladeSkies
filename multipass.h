@@ -19,6 +19,11 @@ static bool parseToyMap(const std::string& text, ShaderEntry& entry) {
 				entry.updateHz < 1 || entry.updateHz > 240) return false;
 			continue;
 		}
+		if (key == "loop") {
+			if (entry.loopFrames || !(row >> entry.loopFrames) || row >> extra ||
+				entry.loopFrames < 2) return false;
+			continue;
+		}
 		if (key == "size") {
 			if (entry.width || !(row >> entry.width >> entry.height) || row >> extra ||
 				entry.width < 1 || entry.height < 1 || entry.width > 2048 || entry.height > 2048)
@@ -38,6 +43,8 @@ static bool parseToyMap(const std::string& text, ShaderEntry& entry) {
 		if (row >> extra) return false;
 	}
 	if (!entry.width || !present[4]) return false;
+	if (entry.loopFrames && (!entry.updateHz || entry.loopFrames > INT_MAX / (4 * entry.width * entry.height)))
+		return false; // raw RGBA8 offsets must fit the 32-bit reader
 	for (int i = 0; i < 5; ++i) {
 		if (!present[i]) continue;
 		for (char input : slots[i].inputs)
@@ -56,7 +63,7 @@ static std::string toySource(const std::string& path) {
 	return src;
 }
 
-static bool loadToyFolder(const std::string& path, const std::string& name) {
+static bool loadToyFolder(const std::string& path, const std::string& name, bool bake = false) {
 	ShaderEntry entry = {};
 	entry.name = name;
 	entry.path = path;
@@ -68,6 +75,14 @@ static bool loadToyFolder(const std::string& path, const std::string& name) {
 	if (!glfn.hasFbo || !gProjectProg || !glfn.glUniform3fv) {
 		print("MarmaladeSkies: multipass unavailable for %s", name.c_str());
 		return false;
+	}
+	if (entry.loopFrames && !bake) {
+		WIN32_FILE_ATTRIBUTE_DATA info;
+		if (!GetFileAttributesExA((path + "\\Image.rgba").c_str(), GetFileExInfoStandard, &info) ||
+			info.nFileSizeHigh || info.nFileSizeLow != (DWORD)(entry.width * entry.height * 4 * entry.loopFrames)) {
+			print("MarmaladeSkies: missing or wrong size %s/Image.rgba, bake the loop first", path.c_str());
+			return false;
+		}
 	}
 	std::string common = toySource(path + "\\Common.txt");
 	if (entry.worldSky) {
@@ -104,6 +119,12 @@ static bool loadToyFolder(const std::string& path, const std::string& name) {
 		if (!entry.program) return false;
 		populateUniforms(entry);
 		entry.locSkyAxis = glfn.glGetUniformLocation(entry.program, "msSkyAxis");
+	}
+	// Playback needs only the display program. Keep the pass list for
+	// selection and crossfade routing, without compiling the ray tracer.
+	if (entry.loopFrames && !bake) {
+		gShaders.push_back(entry);
+		return true;
 	}
 	for (auto& pass : entry.passes) {
 		std::string file = pass.slot == 4 ? "Image.txt" : std::string("Buffer ") + char('A' + pass.slot) + ".txt";
@@ -164,18 +185,23 @@ struct ToyTargets {
 	GLuint idle;
 	float axis[3];
 	double sinceUpdate;
+	FILE* loop;
+	std::vector<unsigned char> pixels;
+	double loopStart;
+	int loopIndex;
 };
 static ToyTargets gToyTargets[2] = {};
 
 static void releaseToyTargets(int pair, bool deleteGL) {
 	ToyTargets& targets = gToyTargets[pair];
-	if (!targets.idle) return;
+	if (!targets.idle && !targets.loop) return;
+	if (targets.loop) fclose(targets.loop);
 	if (deleteGL) {
 		for (auto& t : targets.slots) {
 			if (t.fbo) glfn.glDeleteFramebuffers(1, &t.fbo);
 			if (t.texture) glDeleteTextures(1, &t.texture);
 		}
-		glDeleteTextures(1, &targets.idle);
+		if (targets.idle) glDeleteTextures(1, &targets.idle);
 	}
 	targets = {};
 }
@@ -192,8 +218,20 @@ static bool initToyTargets(const ShaderEntry& sh, int pair) {
 	releaseToyTargets(pair, true);
 	ToyTargets& targets = gToyTargets[pair];
 	const GLuint base = 0x4D530020u + 8u * pair; // stay out of Tribes' low texture IDs
-	targets.idle = base + 5;
 	glfn.glActiveTexture(GL_TEXTURE0);
+	if (sh.loopFrames) {
+		const int bytes = sh.width * sh.height * 4;
+		if (fopen_s(&targets.loop, (sh.path + "\\Image.rgba").c_str(), "rb") ||
+			fseek(targets.loop, 0, SEEK_END) || ftell(targets.loop) != bytes * sh.loopFrames) return false;
+		targets.pixels.resize(bytes);
+		targets.loopStart = gElapsed;
+		targets.loopIndex = -1;
+		targets.slots[4].texture = base + 4;
+		bindToyTexture(base + 4, GL_LINEAR);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sh.width, sh.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		return true;
+	}
+	targets.idle = base + 5;
 	bindToyTexture(targets.idle, GL_NEAREST);
 	const unsigned char zeros[256 * 3 * 4] = {};
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 3, 0, GL_RGBA, GL_UNSIGNED_BYTE, zeros);
@@ -220,7 +258,8 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 	if (frame == 0 && !initToyTargets(sh, pair)) {
 		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 		releaseToyTargets(pair, true);
-		print("MarmaladeSkies: RGBA32F targets unavailable for %s", sh.name.c_str());
+		print("MarmaladeSkies: %s unavailable for %s",
+			sh.loopFrames ? "Image.rgba or matching loop length" : "RGBA32F targets", sh.name.c_str());
 		gPairFrame[pair] = -1; // retry only on reselection or reload
 		return false;
 	}
@@ -253,6 +292,27 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 		if (sh.locSkyAxis >= 0) glfn.glUniform3f(sh.locSkyAxis, axis[0], axis[1], axis[2]);
 		drawFullscreenQuad();
 	};
+	if (sh.loopFrames) {
+		// Follow the animation clock, skipping stale frames after a stall.
+		const int index = (int)fmod((gElapsed - targets.loopStart) * sh.updateHz, sh.loopFrames);
+		const bool changed = index != targets.loopIndex;
+		if (changed) {
+			const int bytes = (int)targets.pixels.size();
+			if (fseek(targets.loop, index * bytes, SEEK_SET) ||
+				fread(targets.pixels.data(), 1, bytes, targets.loop) != (size_t)bytes) {
+				print("MarmaladeSkies: cannot read %s/Image.rgba", sh.name.c_str());
+				releaseToyTargets(pair, true);
+				gPairFrame[pair] = -1;
+				return false;
+			}
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, scratch.texture);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, sh.width, sh.height, GL_RGBA, GL_UNSIGNED_BYTE, targets.pixels.data());
+			targets.loopIndex = index;
+		}
+		project();
+		return changed;
+	}
 	if (sh.updateHz && frame > 0) {
 		targets.sinceUpdate += dt;
 		if (targets.sinceUpdate < 1.0 / sh.updateHz) {

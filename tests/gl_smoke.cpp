@@ -244,9 +244,85 @@ static void toyPixel(int pair, int slot, int x, int y, float* pixel) {
 	requireNoGlError("multipass pixel read");
 }
 
-static void checkToy(char* camera, const char* folder) {
+// Run the live graph at fixed time steps. Warm up feedback, then overlap
+// the tail with the head so the last frame leads directly into the first.
+static void bakeLoop(ShaderEntry sh) {
+	const int frames = sh.loopFrames, hz = sh.updateHz;
+	const int bytes = sh.width * sh.height * 4;
+	int blend = (std::min)(frames / 2, (std::max)(1, hz / 2));
+	blend = (std::min)(blend, 32 * 1024 * 1024 / bytes);
+	const std::string dest = sh.path + "\\Image.rgba", temp = dest + ".tmp";
+	FILE* file = NULL;
+	require(!fopen_s(&file, temp.c_str(), "wbx"), "cannot create new Image.rgba.tmp");
+	std::vector<unsigned char> head(bytes * blend), pixels(bytes);
+	const double saved = gElapsed;
+	const GLint vp[] = {0, 0, 32, 32};
+	const float fwd[] = {0,1,0}, right[] = {1,0,0}, up[] = {0,0,1}, haze[] = {0,0,0};
+	sh.loopFrames = sh.updateHz = 0; // drive live passes directly
+	for (int frame = 0; frame < hz + blend + frames; ++frame) {
+		gElapsed = (double)frame / hz;
+		require(renderToy(sh, 0, frame, 1.f/hz, vp, 0, 1, false, fwd, right, up, haze), "bake pass");
+		if (frame < hz) continue;
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gToyTargets[0].slots[4].fbo);
+		glReadPixels(0, 0, sh.width, sh.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		requireNoGlError("bake readback");
+		const int i = frame - hz;
+		if (i < blend) {
+			memcpy(head.data() + i * bytes, pixels.data(), bytes);
+			continue;
+		}
+		if (i >= frames) {
+			const unsigned char* start = head.data() + (i - frames) * bytes;
+			const int weight = i - frames + 1;
+			for (int j = 0; j < bytes; ++j)
+				pixels[j] = (unsigned char)(((blend-weight)*pixels[j] + weight*start[j] + blend/2) / blend);
+		}
+		require(fwrite(pixels.data(), 1, bytes, file) == (size_t)bytes, "loop write failed");
+	}
+	gElapsed = saved;
+	releaseToyTargets(0, true);
+	require(fclose(file) == 0 && MoveFileExA(temp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING),
+		"cannot publish completed Image.rgba");
+	printf("Baked %d frames at %d Hz, %d-frame overlap, %d bytes.\n", frames, hz, blend, frames * bytes);
+}
+
+static void checkLoop(const ShaderEntry& sh) {
+	const GLint vp[] = {0, 0, 32, 32};
+	const float fwd[] = {0,1,0}, right[] = {1,0,0}, up[] = {0,0,1}, haze[] = {0,0,0};
+	const double saved = gElapsed;
+	std::vector<unsigned char> first(sh.width * sh.height * 4), pixels(first.size());
+	auto draw = [&](int frame, double time, bool changed, int index) {
+		gElapsed = time / sh.updateHz;
+		require(renderToy(sh, 0, frame, 0.001f, vp, 0, 1, false, fwd, right, up, haze) == changed,
+			"unexpected loop update");
+		auto& t = gToyTargets[0];
+		require(t.loopIndex == index && !t.slots[0].fbo && !t.slots[4].fbo, "loop index or allocation");
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, t.slots[4].texture);
+		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+		requireNoGlError("loop readback");
+		require(pixels == t.pixels, "loop texture upload");
+	};
+	draw(0, 0, true, 0);
+	first = pixels;
+	draw(1, 0.5, false, 0);
+	draw(1, sh.loopFrames - 0.5, true, sh.loopFrames - 1);
+	require(first != pixels, "loop did not animate");
+	draw(2, sh.loopFrames + 0.25, true, 0);
+	require(first == pixels, "loop failed to wrap");
+	releaseToyTargets(0, true);
+	gElapsed = saved;
+	printf("Loop upload, cache, skip, wrap and cleanup passed.\n");
+}
+
+static void checkToy(char* camera, const char* folder, bool bake) {
 	ShaderEntry invalid = {};
 	require(!parseToyMap("size 32 32\nA - - - -\nImage D - - -", invalid), "accepted missing D");
+	ShaderEntry noRate = {}, oversized = {};
+	require(!parseToyMap("size 32 32\nloop 2\nA - - - -\nImage A - - -", noRate), "loop without refresh");
+	require(!parseToyMap("size 2048 2048\nrefresh 30\nloop 128\nA - - - -\nImage A - - -", oversized),
+		"loop byte count overflows 32-bit offsets");
 	const int first = (int)gShaders.size();
 	scanToyFolders("tests");
 	require((int)gShaders.size() == first + 1 && gShaders.back().name == "toy", "folder discovery");
@@ -283,7 +359,15 @@ static void checkToy(char* camera, const char* folder) {
 	require(p[0] == 0 && p[1] == 1 && p[3] == 7391, "stale feedback after reload");
 	printf("Multipass routing, feedback, crossfade and restart passed.\n");
 	if (!folder || !*folder) return;
+	if (bake) {
+		require(loadToyFolder(folder, "bake", true) && gShaders.back().loopFrames, "expected a loop preset");
+		bakeLoop(gShaders.back());
+	}
 	require(loadToyFolder(folder, "external"), "could not compile external passes");
+	if (gShaders.back().loopFrames) {
+		checkLoop(gShaders.back());
+		return;
+	}
 	switchToShader((int)gShaders.size() - 1);
 	const auto& sh = gShaders.back();
 	for (int frame = 0; frame < 8; ++frame) {
@@ -399,7 +483,7 @@ int main(int argc, char** argv) {
 	checkFeedback(camera, 1);
 	checkCompositing(camera);
 	if (argc > 1 || GetFileAttributesA("tests\\toy\\channels.txt") != INVALID_FILE_ATTRIBUTES)
-		checkToy(camera, argc > 1 ? argv[1] : NULL);
+		checkToy(camera, argc > 1 ? argv[1] : NULL, argc > 2 && !strcmp(argv[2], "bake"));
 
 	printf("GL smoke passed on %s (%s), all 14 shaders.\n", gGlRendererStr.c_str(), gGlVersionStr.c_str());
 	wglMakeCurrent(NULL, NULL);
