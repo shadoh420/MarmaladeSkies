@@ -75,7 +75,7 @@ void main() {
     }
 
     vec3 bg = vec3(0.02, 0.005, 0.012);
-    vec3 col = aces(bg + accum * 0.72);
+    vec3 col = aces(bg + accum * 1.45);
 
     float fog = exp(-max(rd.z, 0.0) * 6.5) * uHorizonBlend;
     col = mix(col, uHazeColor, clamp(fog, 0.0, 1.0));

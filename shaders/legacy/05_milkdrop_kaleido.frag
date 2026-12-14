@@ -18,7 +18,7 @@ vec3 hsv2rgb(vec3 c) {
 }
 
 void main() {
-    float dt = clamp(iTimeDelta, 0.001, 0.05);
+    float dt = clamp(iTimeDelta, 0.0002, 0.05);
     vec2 p = vUv - 0.5;
     float r = length(p);
     float a = atan(p.y, p.x);
@@ -35,7 +35,7 @@ void main() {
     wp += normalize(p + vec2(1e-4)) * ripple;
 
     vec3 prev = texture2D(uPrevFrame, wp + 0.5).rgb;
-    vec3 col = prev * pow(0.948, stepScale);
+    vec3 col = prev * pow(0.942, stepScale);
 
     // 6-fold kaleidoscope angular fold
     float sector = 3.14159265 / 3.0;
@@ -58,9 +58,7 @@ void main() {
     vec3 c1 = hsv2rgb(vec3(fract(iTime * 0.06 + r * 0.7), 0.9, 1.0));
     vec3 c2 = hsv2rgb(vec3(fract(iTime * 0.06 + 0.45 + uTreble * 0.2), 0.85, 1.0));
 
-    col += c1 * line1 * 0.42;
-    col += c2 * line2 * 0.38;
-
-    col = col / (1.0 + col * 0.20);
+    col += (c1 * line1 * 0.34 + c2 * line2 * 0.30) * stepScale;
+    col = min(col, vec3(3.0));
     gl_FragColor = vec4(col, 1.0);
 }

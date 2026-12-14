@@ -47,7 +47,7 @@
 
 #pragma comment(lib, "opengl32.lib")
 
-static const char* VERSION = "0.3.1";
+static const char* VERSION = "0.4";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).

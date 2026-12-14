@@ -70,7 +70,7 @@ void main() {
 
         float nodeBoost = (dNode < dBar) ? (1.35 + uBeat * 2.0) : 1.0;
 
-        glowAccum += beamCol * barGlow * nodeBoost * (0.024 + spec * 0.060 + packet * 0.042 + uBeat * 0.032);
+        glowAccum += beamCol * barGlow * nodeBoost * (0.036 + spec * 0.085 + packet * 0.060 + uBeat * 0.045);
 
         zDist += d * 0.72 + 0.14;
         if (zDist > 26.0) break;

@@ -18,18 +18,19 @@ vec3 hsv2rgb(vec3 c) {
 }
 
 void main() {
-    float dt = clamp(iTimeDelta, 0.001, 0.05);
+    float dt = clamp(iTimeDelta, 0.0002, 0.05);
+    float step60 = dt * 60.0;
     vec2 p = vUv - 0.5;
     float r = length(p);
     float a = atan(p.y, p.x);
 
     // MilkDrop-style per-frame zoom + spiral twist + organic sine warp
-    float zoom = 1.0 - (0.018 + uBass * 0.035 + uBeat * 0.03) * (dt * 60.0);
-    float rot = (0.007 + uMid * 0.018) * sin(iTime * 0.37) * (dt * 60.0);
+    float zoom = 1.0 - (0.018 + uBass * 0.035 + uBeat * 0.03) * step60;
+    float rot = (0.007 + uMid * 0.018) * sin(iTime * 0.37) * step60;
     float cs = cos(rot), sn = sin(rot);
 
     vec2 wp = mat2(cs, -sn, sn, cs) * (p * zoom);
-    wp += 0.004 * (dt * 60.0) * vec2(
+    wp += 0.004 * step60 * vec2(
         sin(wp.y * 10.0 + iTime * 1.4 + uBass * 4.0),
         cos(wp.x * 10.0 - iTime * 1.1 + uMid * 4.0)
     );
@@ -43,7 +44,7 @@ void main() {
     prev.b = texture2D(uPrevFrame, prevUv - chroma).b;
 
     // Frame-rate independent decay
-    float decay = pow(0.955, dt * 60.0);
+    float decay = pow(0.945, step60);
     vec3 col = prev * decay;
 
     // Audio-reactive polar waveform ring (mirrored/periodic so 0 and 2*pi meet seamlessly)
@@ -65,15 +66,14 @@ void main() {
     vec3 c1 = hsv2rgb(vec3(fract(iTime * 0.05 + 0.18 * sin(rotA) + uBass * 0.15), 0.85, 1.0));
     vec3 c2 = hsv2rgb(vec3(fract(iTime * 0.05 + 0.55 - r * 0.6 + 0.12 * cos(a * 2.0)), 0.9, 1.0));
 
-    col += c1 * ringGlow * 0.42;
-    col += c2 * starGlow * 0.32;
+    vec3 emit = c1 * ringGlow * 0.32 + c2 * starGlow * 0.24;
 
     // Gentle beat core bloom
-    float core = exp(-r * 14.0) * (0.12 + uBeat * 0.65);
-    col += mix(c1, vec3(1.0), 0.4) * core * 0.35;
+    float core = exp(-r * 14.0) * (0.10 + uBeat * 0.55);
+    emit += mix(c1, vec3(1.0), 0.35) * core * 0.28;
 
-    // Soft tone clamp so feedback never blows out to flat white
-    col = col / (1.0 + col * 0.22);
+    col += emit * step60;
+    col = min(col, vec3(3.0));
 
     gl_FragColor = vec4(col, 1.0);
 }

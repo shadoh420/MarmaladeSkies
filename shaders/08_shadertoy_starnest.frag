@@ -54,7 +54,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
     // Subtle color saturation & cosmic tinting
     float lum = length(v);
-    vec3 col = mix(vec3(lum), v, 0.85) * 0.015;
+    vec3 col = mix(vec3(lum), v, 0.85) * 0.045;
     col *= mix(vec3(0.85, 0.95, 1.15), vec3(1.15, 0.82, 1.1), clamp(uMid, 0.0, 1.0));
     col = aces(col);
 
