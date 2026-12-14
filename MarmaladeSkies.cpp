@@ -446,6 +446,7 @@ struct ShaderEntry : ShaderProgram {
 	std::vector<ToyPass> passes; // empty for ordinary .frag files
 	int width, height;
 	bool worldSky;
+	GLint locSkyAxis;
 	float elevation;
 	int updateHz;
 };

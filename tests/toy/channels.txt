@@ -1,4 +1,5 @@
 size 32 24
+world 0
 A A D M K
 B A B - -
 C B - - -

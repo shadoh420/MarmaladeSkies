@@ -199,6 +199,27 @@ static void checkCompositing(char* camera) {
 	memcpy(camera + 0x74, quarterTurn, sizeof(quarterTurn));
 	checkPixel(camera, "world quarter turn", 1, 0.5f, 0.5f);
 	require(gPairFrame[gActivePair] == 1, "camera motion advanced cached graph");
+	// Direction-only debug texture. Compare neighboring ray angles with all
+	// star, lensing, feedback and bloom terms absent.
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gToyTargets[gActivePair].slots[4].fbo);
+	std::vector<float> rays(512 * 4);
+	glReadPixels(0, 128, 512, 1, GL_RGBA, GL_FLOAT, rays.data());
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, target);
+	for (int degrees : { 0, 45, 90, 135 }) {
+		int x = 256;
+		while (x < 510 && atan2f(rays[4*x]-0.5f,0.5f-rays[4*x+2]) < degrees*0.017453293f) ++x;
+		float dx = rays[4*x]-rays[4*x-4], dz = rays[4*x+2]-rays[4*x-2];
+		printf("Ray debug %d deg: %.3f degrees per texel at width 1024\n", degrees, 57.29578f*sqrtf(dx*dx+dz*dz));
+	}
+	requireNoGlError("ray debug");
+	memcpy(camera + 0x74, identityCamera, sizeof(identityCamera));
+	require(loadToyFolder("tests\\toy", "display_debug") && gShaders.back().program, "custom sky display");
+	gShaders.back().updateHz = 1;
+	switchToShader((int)gShaders.size() - 1);
+	checkPixel(camera, "display samples Image and resolution", 0.25f, 0.5f, 0.5f);
+	memcpy(camera + 0x74, quarterTurn, sizeof(quarterTurn));
+	checkPixel(camera, "live display ray after yaw", 0.25f, 1.0f, 0.5f);
+	require(gPairFrame[gActivePair] == 1, "display reran graph during yaw");
 	memcpy(camera + 0x74, identityCamera, sizeof(identityCamera));
 	gHorizonBlend = 0.35f;
 	gFadeSec = 2.0f;

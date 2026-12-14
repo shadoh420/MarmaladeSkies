@@ -86,6 +86,25 @@ static bool loadToyFolder(const std::string& path, const std::string& name) {
 	const std::string header = std::string("#version 420 compatibility\n") + SHADERTOY_UNIFORMS +
 		"uniform sampler2D iChannel1, iChannel2, iChannel3;\n"
 		"uniform float iFrameRate;\n#line 1 1\n" + common + "\n#line 1 2\n";
+	// A world preset may keep expensive detail in a bounded image and shade
+	// the rest from live rays. Apply game haze and opacity after composition.
+	const std::string display = path + "\\Display.glsl";
+	if (entry.worldSky && GetFileAttributesA(display.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		std::string src = header + toySource(display) +
+			"\nuniform vec3 msSkyAxis;\n"
+			"void main(){\n"
+			"    vec3 d = normalize(vRay);\n"
+			"    vec3 r = normalize(vec3(msSkyAxis.y, -msSkyAxis.x, 0.0));\n"
+			"    vec3 local = vec3(dot(d,r), dot(d,cross(r,msSkyAxis)), -dot(d,msSkyAxis));\n"
+			"    vec3 col = msDisplay(local, iChannel0);\n"
+			"    float fog = exp(-max(d.z,0.0)*6.5) * uHorizonBlend;\n"
+			"    gl_FragColor = vec4(mix(col,uHazeColor,fog), uAlpha);\n"
+			"}\n";
+		entry.program = linkProgram(VERTEX_SHADER_330_SRC, src.c_str(), display.c_str());
+		if (!entry.program) return false;
+		populateUniforms(entry);
+		entry.locSkyAxis = glfn.glGetUniformLocation(entry.program, "msSkyAxis");
+	}
 	for (auto& pass : entry.passes) {
 		std::string file = pass.slot == 4 ? "Image.txt" : std::string("Buffer ") + char('A' + pass.slot) + ".txt";
 		std::string label = name + "/" + file;
@@ -219,11 +238,26 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 		targets.axis[2] = sinf(tilt);
 	}
 	const float* axis = sh.worldSky ? targets.axis : NULL;
+	auto project = [&]() {
+		if (!sh.program) {
+			drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze, axis);
+			return;
+		}
+		setBlendState(alpha, forceBlend);
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, scratch.texture);
+		glfn.glUseProgram(sh.program);
+		const float res[12] = { (float)sh.width, (float)sh.height, 1 };
+		bindShaderUniforms(sh, frame, dt, (float)vp[2], (float)vp[3], alpha, fwd, right, up, haze, res);
+		if (sh.locAudio >= 0) glfn.glUniform1i(sh.locAudio, 0);
+		if (sh.locSkyAxis >= 0) glfn.glUniform3f(sh.locSkyAxis, axis[0], axis[1], axis[2]);
+		drawFullscreenQuad();
+	};
 	if (sh.updateHz && frame > 0) {
 		targets.sinceUpdate += dt;
 		if (targets.sinceUpdate < 1.0 / sh.updateHz) {
 			// A camera turn still needs a fresh projection on every game frame.
-			drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze, axis);
+			project();
 			return false; // keep the graph's iFrame and feedback unchanged
 		}
 		dt = (float)targets.sinceUpdate;
@@ -253,6 +287,6 @@ static bool renderToy(const ShaderEntry& sh, int pair, int frame, float dt, cons
 	}
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 	glViewport(vp[0], vp[1], vp[2], vp[3]);
-	drawProjectedTexture(scratch.texture, false, alpha, forceBlend, fwd, right, up, haze, axis);
+	project();
 	return true;
 }
