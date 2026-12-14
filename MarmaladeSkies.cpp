@@ -1,24 +1,28 @@
 // MarmaladeSkies: audio-reactive 3D GLSL sky visualizer for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.3):
-//  - Hooks Sky::render via its vtable slot (0x0065f7a0 -> 0x004d8570), preserving full
-//    compatibility with stock skies, night maps (StarFix140), and xSky.
+// Features (v0.5):
+//  - Hooks Sky::render via its vtable slot (0x0065f7a0 -> 0x004d8570), chaining with prior
+//    Sky::render hooks and preserving compatibility with stock skies, StarFix140, and xSky.
 //  - Captures Windows audio via WASAPI loopback (excluding Tribes.exe's own SFX on
-//    Windows 10 21H2+ / Windows 11, with automatic fallback to system loopback).
-//  - Runs a 1024-point FFT + auto-gain + beat detector each frame and uploads a 512x2
+//    Windows 10 21H2+ / Windows 11, with automatic fallback to 48 kHz autoconverted
+//    system loopback and automatic default-device switch recovery).
+//  - Runs a precomputed-table 1024-point FFT + framerate-independent AGC + pre-AGC beat
+//    detector (only re-running FFT when new audio arrives) and uploads a 512x2
 //    Shadertoy-compatible audio texture (row 0 = FFT spectrum, row 1 = waveform), plus
-//    band levels (uBass/uMid/uTreble/uEnergy/uBeat) and monotonic audio-integrated clocks
-//    (uBassTime/uMidTime/uTrebleTime/uBeatTime) that surge forward smoothly on beats.
+//    band levels (uBass/uMid/uTreble/uEnergy/uBeat) and double-accumulated audio clocks
+//    (uBassTime/uMidTime/uTrebleTime/uBeatTime).
 //  - Reconstructs exact world-space camera rays from TS::Camera (fTCW, fWs, fWc, fNearDist)
 //    so 3D sky shaders track yaw, pitch, roll, and sniper zoom seamlessly.
-//  - 16-bit half-float HDR ping-pong FBOs (GL_RGBA16F, 1024x1024, fallback GL_RGBA8) for
-//    MilkDrop-style feedback shaders (uPrevFrame) with conformal stereographic dome,
-//    kaleidoscope cube, or screen-space projection.
+//  - 4-slot 16-bit half-float HDR ping-pong FBOs (GL_RGBA16F, 1024x1024, fallback GL_RGBA8)
+//    so both outgoing and incoming feedback shaders animate live during crossfades, with
+//    conformal stereographic dome, seamless mirrored cube, or screen-space projection.
 //  - Reads Tribes' live fog/haze color (surface + 0x30) into uHazeColor for natural horizon
 //    blending, and supports MarmaladeSkies::SetHaze(r, g, b) / ResetHaze().
-//  - Smooth preset crossfading (default 2.0s) across 3D and feedback shaders.
+//  - Smooth preset crossfading (default 2.0s) with exact alpha math and GL_CONSTANT_ALPHA
+//    blending across 3D, feedback, and Shadertoy shaders.
 //  - Direct Shadertoy compatibility: drop any `void mainImage(out vec4, in vec2)` audio
-//    shader into plugins\MarmaladeSkies\ and it compiles under GLSL 330 compatibility.
+//    shader into plugins\MarmaladeSkies\ and it compiles under GLSL 330 compatibility
+//    (2D Shadertoy shaders automatically project onto the 3D sky dome).
 //
 // Console commands:
 //  MarmaladeSkies::Enable() / MarmaladeSkies::Disable() / MarmaladeSkies::Toggle()
@@ -34,6 +38,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <gl/GL.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +52,7 @@
 
 #pragma comment(lib, "opengl32.lib")
 
-static const char* VERSION = "0.4";
+static const char* VERSION = "0.5";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -71,13 +76,24 @@ static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
+static HMODULE gDllModule = NULL;
+
+static bool isSupportedTribesExe() {
+	static const BYTE expectedSky[10] = { 0x83, 0xec, 0x1c, 0x56, 0x8b, 0xf1, 0x80, 0x7e, 0x40, 0x00 };
+	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
+	if ((DWORD)GetModuleHandleA(NULL) != 0x400000) return false;
+	if (memcmp(SKY_RENDER_ORIG, expectedSky, sizeof(expectedSky)) != 0) return false;
+	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
+	return true;
+}
+
 static void print(const char* fmt, const char* a = "", const char* b = "") {
 	if (*CONSOLE)
 		consolePrintf(*CONSOLE, 1, fmt, a, b);
 }
 
 // ---------------------------------------------------------------------------------------
-// Minimal OpenGL 2.0 + FBO + Half-Float extension loader.
+// Minimal OpenGL 2.0 + FBO + Half-Float + BlendColor extension loader.
 
 #ifndef GL_FRAGMENT_SHADER
 #define GL_FRAGMENT_SHADER                0x8B30
@@ -85,7 +101,10 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_COMPILE_STATUS                 0x8B81
 #define GL_LINK_STATUS                    0x8B82
 #define GL_INFO_LOG_LENGTH                0x8B84
+#define GL_ACTIVE_UNIFORMS                0x8B86
 #define GL_CURRENT_PROGRAM                0x8B8D
+#define GL_FLOAT_VEC2                     0x8B50
+#define GL_FLOAT_VEC3                     0x8B51
 #define GL_TEXTURE0                       0x84C0
 #define GL_TEXTURE1                       0x84C1
 #define GL_ACTIVE_TEXTURE                 0x84E0
@@ -99,6 +118,11 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #ifndef GL_RGBA16F
 #define GL_RGBA16F                        0x881A
 #define GL_HALF_FLOAT                     0x140B
+#endif
+#ifndef GL_CONSTANT_ALPHA
+#define GL_CONSTANT_ALPHA                 0x8003
+#define GL_ONE_MINUS_CONSTANT_ALPHA       0x8004
+#define GL_BLEND_COLOR                    0x8005
 #endif
 
 typedef char GLchar;
@@ -116,6 +140,7 @@ typedef void(APIENTRY* PFNGLGETPROGRAMINFOLOGPROC)(GLuint, GLsizei, GLsizei*, GL
 typedef void(APIENTRY* PFNGLUSEPROGRAMPROC)(GLuint);
 typedef void(APIENTRY* PFNGLDELETEPROGRAMPROC)(GLuint);
 typedef GLint(APIENTRY* PFNGLGETUNIFORMLOCATIONPROC)(GLuint, const GLchar*);
+typedef void(APIENTRY* PFNGLGETACTIVEUNIFORMPROC)(GLuint, GLuint, GLsizei, GLsizei*, GLint*, GLenum*, GLchar*);
 typedef void(APIENTRY* PFNGLUNIFORM1FPROC)(GLint, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM1IPROC)(GLint, GLint);
 typedef void(APIENTRY* PFNGLUNIFORM2FPROC)(GLint, GLfloat, GLfloat);
@@ -123,6 +148,7 @@ typedef void(APIENTRY* PFNGLUNIFORM3FPROC)(GLint, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM4FPROC)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void(APIENTRY* PFNGLUNIFORM3FVPROC)(GLint, GLsizei, const GLfloat*);
 typedef void(APIENTRY* PFNGLACTIVETEXTUREPROC)(GLenum);
+typedef void(APIENTRY* PFNGLBLENDCOLORPROC)(GLclampf, GLclampf, GLclampf, GLclampf);
 typedef void(APIENTRY* PFNGLGENFRAMEBUFFERSPROC)(GLsizei, GLuint*);
 typedef void(APIENTRY* PFNGLBINDFRAMEBUFFERPROC)(GLenum, GLuint);
 typedef void(APIENTRY* PFNGLFRAMEBUFFERTEXTURE2DPROC)(GLenum, GLenum, GLenum, GLuint, GLint);
@@ -144,6 +170,7 @@ struct GLFuncs {
 	PFNGLUSEPROGRAMPROC glUseProgram;
 	PFNGLDELETEPROGRAMPROC glDeleteProgram;
 	PFNGLGETUNIFORMLOCATIONPROC glGetUniformLocation;
+	PFNGLGETACTIVEUNIFORMPROC glGetActiveUniform;
 	PFNGLUNIFORM1FPROC glUniform1f;
 	PFNGLUNIFORM1IPROC glUniform1i;
 	PFNGLUNIFORM2FPROC glUniform2f;
@@ -151,6 +178,7 @@ struct GLFuncs {
 	PFNGLUNIFORM4FPROC glUniform4f;
 	PFNGLUNIFORM3FVPROC glUniform3fv;
 	PFNGLACTIVETEXTUREPROC glActiveTexture;
+	PFNGLBLENDCOLORPROC glBlendColor;
 	PFNGLGENFRAMEBUFFERSPROC glGenFramebuffers;
 	PFNGLBINDFRAMEBUFFERPROC glBindFramebuffer;
 	PFNGLFRAMEBUFFERTEXTURE2DPROC glFramebufferTexture2D;
@@ -179,6 +207,7 @@ static bool loadGLFuncs() {
 	LOAD_GL(glUseProgram, PFNGLUSEPROGRAMPROC);
 	LOAD_GL(glDeleteProgram, PFNGLDELETEPROGRAMPROC);
 	LOAD_GL(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC);
+	LOAD_GL(glGetActiveUniform, PFNGLGETACTIVEUNIFORMPROC);
 	LOAD_GL(glUniform1f, PFNGLUNIFORM1FPROC);
 	LOAD_GL(glUniform1i, PFNGLUNIFORM1IPROC);
 	LOAD_GL(glUniform2f, PFNGLUNIFORM2FPROC);
@@ -186,6 +215,9 @@ static bool loadGLFuncs() {
 	LOAD_GL(glUniform4f, PFNGLUNIFORM4FPROC);
 	LOAD_GL(glUniform3fv, PFNGLUNIFORM3FVPROC);
 	LOAD_GL(glActiveTexture, PFNGLACTIVETEXTUREPROC);
+
+	glfn.glBlendColor = (PFNGLBLENDCOLORPROC)wglGetProcAddress("glBlendColor");
+	if (!glfn.glBlendColor) glfn.glBlendColor = (PFNGLBLENDCOLORPROC)wglGetProcAddress("glBlendColorEXT");
 
 	glfn.glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)wglGetProcAddress("glGenFramebuffers");
 	if (!glfn.glGenFramebuffers) glfn.glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)wglGetProcAddress("glGenFramebuffersEXT");
@@ -246,7 +278,7 @@ static const char* VERTEX_SHADER_330_SRC =
 "    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);\n"
 "}\n";
 
-// Preamble prepended to Shadertoy-format shaders (those containing `void mainImage(`).
+// Preamble prepended to Shadertoy-format shaders (those defining `mainImage(`).
 static const char* SHADERTOY_HEADER_SRC =
 "#version 330 compatibility\n"
 "uniform float iTime;\n"
@@ -254,6 +286,8 @@ static const char* SHADERTOY_HEADER_SRC =
 "uniform int iFrame;\n"
 "uniform vec3 iResolution;\n"
 "uniform vec4 iMouse;\n"
+"uniform vec4 iDate;\n"
+"uniform float iSampleRate;\n"
 "uniform vec3 iChannelResolution[4];\n"
 "uniform sampler2D iChannel0;\n"
 "uniform float uBass, uMid, uTreble, uEnergy, uBeat;\n"
@@ -273,21 +307,19 @@ static const char* SHADERTOY_FOOTER_SRC =
 "    gl_FragColor = vec4(_msOut.rgb, uAlpha);\n"
 "}\n";
 
-// Projects a 2D HDR feedback FBO onto the 3D sky with conformal stereographic dome,
-// kaleidoscope cube, or screen-space projection + ACES tonemapping + horizon fog blend.
+// Projects a 2D HDR feedback or 2D Shadertoy FBO onto the 3D sky with conformal
+// stereographic dome, seamless mirrored kaleidoscope cube, or screen-space projection
+// + optional ACES tonemapping (HDR only) + horizon fog blend.
 static const char* PROJECT_SHADER_SRC =
 "#version 120\n"
 "uniform sampler2D uTex;\n"
 "uniform int uProjection;\n"
+"uniform int uHdr;\n"
 "uniform float uAlpha;\n"
 "uniform vec3 uHazeColor;\n"
 "uniform float uHorizonBlend;\n"
 "varying vec2 vUv;\n"
 "varying vec3 vRay;\n"
-"vec2 mirrorUv(vec2 p) {\n"
-"    vec2 m = mod(p, 2.0);\n"
-"    return mix(m, 2.0 - m, step(1.0, m));\n"
-"}\n"
 "vec3 aces(vec3 x) {\n"
 "    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
 "}\n"
@@ -295,25 +327,26 @@ static const char* PROJECT_SHADER_SRC =
 "    vec3 d = normalize(vRay);\n"
 "    vec2 uv = vUv;\n"
 "    if (uProjection == 0) {\n"
-"        // Conformal stereographic zenith dome: angle-preserving, zero polar pinch or horizon squish.\n"
+"        // Conformal stereographic zenith dome: angle-preserving, zero polar pinch.\n"
 "        vec2 stereo = d.xy / (abs(d.z) + 1.0);\n"
-"        uv = mirrorUv(vec2(0.5) + stereo * 0.49);\n"
+"        uv = vec2(0.5) + stereo * 0.49;\n"
 "    } else if (uProjection == 1) {\n"
-"        // 3D kaleidoscope skybox cube.\n"
+"        // Seamless mirrored kaleidoscope cube around the equator.\n"
 "        vec3 a = abs(d);\n"
 "        if (a.x >= a.y && a.x >= a.z) {\n"
 "            uv = vec2(d.y / a.x, d.z / a.x) * 0.5 + 0.5;\n"
 "            if (d.x < 0.0) uv.x = 1.0 - uv.x;\n"
 "        } else if (a.y >= a.x && a.y >= a.z) {\n"
 "            uv = vec2(d.x / a.y, d.z / a.y) * 0.5 + 0.5;\n"
-"            if (d.y > 0.0) uv.x = 1.0 - uv.x;\n"
+"            if (d.y < 0.0) uv.x = 1.0 - uv.x;\n"
 "        } else {\n"
 "            uv = vec2(d.x / a.z, d.y / a.z) * 0.5 + 0.5;\n"
 "            if (d.z < 0.0) uv.y = 1.0 - uv.y;\n"
 "        }\n"
 "        uv = clamp(uv, 0.002, 0.998);\n"
 "    }\n"
-"    vec3 col = aces(texture2D(uTex, uv).rgb);\n"
+"    vec3 col = texture2D(uTex, uv).rgb;\n"
+"    if (uHdr != 0) col = aces(col);\n"
 "    if (uHorizonBlend > 0.001 && uProjection != 2) {\n"
 "        float fog = exp(-max(d.z, 0.0) * 6.5) * uHorizonBlend;\n"
 "        col = mix(col, uHazeColor, clamp(fog, 0.0, 1.0));\n"
@@ -352,8 +385,10 @@ struct ShaderEntry {
 	GLuint program;
 	bool usesFeedback;
 	bool isShadertoy;
+	bool project2D;   // 2D Shadertoy (does not read vRay) -> route through FBO dome projection
+	bool resIsVec3;   // true if iResolution was declared as vec3
 	// Cached uniform locations
-	GLint locTime, locTimeDelta, locFrame, locRes, locMouse, locChanRes;
+	GLint locTime, locTimeDelta, locFrame, locRes, locMouse, locDate, locSampleRate, locChanRes;
 	GLint locAudio, locPrevFrame;
 	GLint locBass, locMid, locTreble, locEnergy, locBeat;
 	GLint locBassTime, locMidTime, locTrebleTime, locBeatTime;
@@ -365,14 +400,13 @@ static AudioCapture gAudio;
 static AudioSnapshot gSnap;
 static std::vector<ShaderEntry> gShaders;
 static int gCurrentShader = 0;
-static std::string gDesiredShaderName; // preserved across Alt-Tab GL context rebuilds
+static std::string gDesiredShaderName; // preserved across Alt-Tab & syntax-error reloads
 static bool gEverLoaded = false;
 
 // Smooth crossfade state
 static int gPrevShader = -1;
 static float gFadeSec = 2.0f;
 static float gFadeT = 1.0f;
-static bool gPrevFrozenFeedback = false;
 
 static bool gEnabled = true;
 static float gAlpha = 1.0f;
@@ -385,14 +419,18 @@ static float gHorizonBlend = 0.35f;
 
 // Map haze/fog state
 static float gMapHaze[3] = { 0.05f, 0.06f, 0.10f };
+static bool gHaveMapHaze = false;
 static bool gCustomHazeOn = false;
+static bool gResetHazePending = false;
 static float gCustomHaze[3] = { 0.04f, 0.03f, 0.08f };
 
 static HGLRC gLastCtx = NULL;
 static bool gGlReady = false;
+static std::string gGlVersionStr;
+static std::string gGlRendererStr;
 static GLuint gAudioTex = 0;
 static GLuint gProjectProg = 0;
-static GLint gProjLocTex = -1, gProjLocMode = -1, gProjLocAlpha = -1;
+static GLint gProjLocTex = -1, gProjLocMode = -1, gProjLocHdr = -1, gProjLocAlpha = -1;
 static GLint gProjLocHaze = -1, gProjLocHorizon = -1;
 static GLint gProjLocFwd = -1, gProjLocRight = -1, gProjLocUp = -1;
 
@@ -402,25 +440,119 @@ static GLint gProjLocFwd = -1, gProjLocRight = -1, gProjLocUp = -1;
 static const GLuint TEX_ID_AUDIO = 0x4D530001u;
 static const GLuint TEX_ID_FBO_BASE = 0x4D530010u;
 
-// 3-slot 1024x1024 HDR FBO pool: 2 slots ping-pong for active feedback shader,
-// 1 slot freezes the outgoing feedback shader during smooth crossfades.
+// 4-slot 1024x1024 HDR FBO pool (2 ping-pong pairs) so both outgoing and incoming
+// feedback shaders stay live and animate smoothly during crossfades.
 static const int FBO_SIZE = 1024;
-static GLuint gFbo[3] = { 0, 0, 0 };
-static GLuint gFboTex[3] = { 0, 0, 0 };
-static int gPingSlot = 0;
-static int gPongSlot = 1;
-static int gFreezeSlot = 2;
+static const int FBO_SLOTS = 4;
+static GLuint gFbo[FBO_SLOTS] = { 0, 0, 0, 0 };
+static GLuint gFboTex[FBO_SLOTS] = { 0, 0, 0, 0 };
+static int gPairPing[2] = { 0, 2 };
+static int gPairPong[2] = { 1, 3 };
+static int gActivePair = 0;
+static int gPrevPair = 1;
+static unsigned int gPendingFboClearMask = 0;
 static bool gFboReady = false;
 static bool gFboHdr = false;
 
 static LARGE_INTEGER gFreq, gLastTime;
 static bool gTimerInit = false;
-static float gElapsed = 0.0f;
+static double gElapsed = 0.0;
 static int gFrameCounter = 0;
 static float gAutoCycleSec = 0.0f;
 static float gAutoCycleAccum = 0.0f;
 static bool gReloadPending = false;
 static char gResultBuf[128];
+
+// ---------------------------------------------------------------------------------------
+// Utility helpers
+
+static std::string stripGlslComments(const std::string& src) {
+	std::string out;
+	out.reserve(src.size());
+	const size_t n = src.size();
+	bool inLine = false;
+	bool inBlock = false;
+	for (size_t i = 0; i < n; i++) {
+		char c = src[i];
+		char next = (i + 1 < n) ? src[i + 1] : '\0';
+		if (inLine) {
+			if (c == '\n') {
+				inLine = false;
+				out.push_back('\n');
+			} else {
+				out.push_back(' ');
+			}
+		} else if (inBlock) {
+			if (c == '*' && next == '/') {
+				inBlock = false;
+				out.push_back(' ');
+				out.push_back(' ');
+				i++;
+			} else if (c == '\n') {
+				out.push_back('\n');
+			} else {
+				out.push_back(' ');
+			}
+		} else {
+			if (c == '/' && next == '/') {
+				inLine = true;
+				out.push_back(' ');
+				out.push_back(' ');
+				i++;
+			} else if (c == '/' && next == '*') {
+				inBlock = true;
+				out.push_back(' ');
+				out.push_back(' ');
+				i++;
+			} else {
+				out.push_back(c);
+			}
+		}
+	}
+	return out;
+}
+
+static bool containsIdentifier(const std::string& code, const char* ident) {
+	const size_t len = strlen(ident);
+	size_t pos = 0;
+	while ((pos = code.find(ident, pos)) != std::string::npos) {
+		bool leftOk = (pos == 0) || !(isalnum((unsigned char)code[pos - 1]) || code[pos - 1] == '_');
+		size_t after = pos + len;
+		bool rightOk = (after >= code.size()) || !(isalnum((unsigned char)code[after]) || code[after] == '_');
+		if (leftOk && rightOk) return true;
+		pos = after;
+	}
+	return false;
+}
+
+static bool containsCaseInsensitive(const char* haystack, const char* needle) {
+	if (!haystack || !needle || !*needle) return false;
+	const size_t nlen = strlen(needle);
+	for (const char* p = haystack; *p; p++) {
+		if (_strnicmp(p, needle, nlen) == 0) return true;
+	}
+	return false;
+}
+
+static void resolveShaderDirs(std::string& mainDir, std::string& legacyDir) {
+	char modPath[MAX_PATH];
+	DWORD len = gDllModule ? GetModuleFileNameA(gDllModule, modPath, MAX_PATH) : 0;
+	if (len > 0 && len < MAX_PATH) {
+		std::string dir(modPath, len);
+		size_t slash = dir.find_last_of("\\/");
+		if (slash != std::string::npos) {
+			dir.resize(slash);
+			mainDir = dir + "\\MarmaladeSkies";
+			legacyDir = mainDir + "\\legacy";
+			return;
+		}
+	}
+	mainDir = "plugins\\MarmaladeSkies";
+	legacyDir = "plugins\\MarmaladeSkies\\legacy";
+}
+
+// ---------------------------------------------------------------------------------------
+// Shader compilation & loading
 
 static GLuint compileStage(GLenum type, const char* src, const char* label) {
 	GLuint sh = glfn.glCreateShader(type);
@@ -476,6 +608,8 @@ static void populateUniforms(ShaderEntry& e) {
 	e.locFrame = glfn.glGetUniformLocation(p, "iFrame");
 	e.locRes = glfn.glGetUniformLocation(p, "iResolution");
 	e.locMouse = glfn.glGetUniformLocation(p, "iMouse");
+	e.locDate = glfn.glGetUniformLocation(p, "iDate");
+	e.locSampleRate = glfn.glGetUniformLocation(p, "iSampleRate");
 	e.locChanRes = glfn.glGetUniformLocation(p, "iChannelResolution");
 	e.locAudio = glfn.glGetUniformLocation(p, "iChannel0");
 	e.locPrevFrame = glfn.glGetUniformLocation(p, "uPrevFrame");
@@ -495,6 +629,25 @@ static void populateUniforms(ShaderEntry& e) {
 	e.locCamRight = glfn.glGetUniformLocation(p, "uCamRight");
 	e.locCamUp = glfn.glGetUniformLocation(p, "uCamUp");
 	e.usesFeedback = (e.locPrevFrame >= 0);
+
+	// Inspect actual GLSL type of iResolution instead of guessing from isShadertoy.
+	e.resIsVec3 = e.isShadertoy;
+	if (e.locRes >= 0 && glfn.glGetActiveUniform) {
+		GLint count = 0;
+		glfn.glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &count);
+		for (GLint i = 0; i < count; i++) {
+			char uname[64];
+			GLsizei ulen = 0;
+			GLint usize = 0;
+			GLenum utype = 0;
+			glfn.glGetActiveUniform(p, (GLuint)i, sizeof(uname) - 1, &ulen, &usize, &utype, uname);
+			uname[ulen] = 0;
+			if (strcmp(uname, "iResolution") == 0) {
+				e.resIsVec3 = (utype == GL_FLOAT_VEC3);
+				break;
+			}
+		}
+	}
 }
 
 static void clearShaders(bool deleteGL) {
@@ -521,14 +674,47 @@ static std::string readTextFile(const char* path) {
 	std::string text((size_t)sz, '\0');
 	fread(&text[0], 1, (size_t)sz, f);
 	fclose(f);
+	// Strip UTF-8 BOM if present (e.g. files saved in Notepad).
+	if (text.size() >= 3 &&
+		(unsigned char)text[0] == 0xEF &&
+		(unsigned char)text[1] == 0xBB &&
+		(unsigned char)text[2] == 0xBF) {
+		text.erase(0, 3);
+	}
 	return text;
 }
 
-static bool usesGLSL330(const std::string& src) {
-	size_t pos = src.find("#version");
-	if (pos == std::string::npos) return false;
-	int ver = atoi(src.c_str() + pos + 8);
-	return ver >= 150;
+static size_t findVersionDirective(const std::string& uncommented) {
+	size_t pos = 0;
+	while ((pos = uncommented.find("#version", pos)) != std::string::npos) {
+		size_t lineStart = uncommented.rfind('\n', pos);
+		size_t i = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+		bool onlyWs = true;
+		while (i < pos) {
+			if (uncommented[i] != ' ' && uncommented[i] != '\t' && uncommented[i] != '\r') {
+				onlyWs = false;
+				break;
+			}
+			i++;
+		}
+		if (onlyWs) return pos;
+		pos += 8;
+	}
+	return std::string::npos;
+}
+
+static bool detectShadertoyMainImage(const std::string& uncommented) {
+	size_t pos = 0;
+	while ((pos = uncommented.find("mainImage", pos)) != std::string::npos) {
+		bool leftOk = (pos == 0) || !(isalnum((unsigned char)uncommented[pos - 1]) || uncommented[pos - 1] == '_');
+		size_t i = pos + 9;
+		while (i < uncommented.size() && (uncommented[i] == ' ' || uncommented[i] == '\t' || uncommented[i] == '\r' || uncommented[i] == '\n'))
+			i++;
+		if (leftOk && i < uncommented.size() && uncommented[i] == '(')
+			return true;
+		pos += 9;
+	}
+	return false;
 }
 
 static void scanShaderDir(const char* dir, const char* namePrefix) {
@@ -550,21 +736,25 @@ static void scanShaderDir(const char* dir, const char* namePrefix) {
 		std::string src = readTextFile(fullPath.c_str());
 		if (src.empty()) continue;
 
-		bool isShadertoy = (src.find("mainImage(") != std::string::npos || src.find("mainImage (") != std::string::npos);
+		std::string code = stripGlslComments(src);
+		bool isShadertoy = detectShadertoyMainImage(code);
+		bool uses3DRay = containsIdentifier(code, "vRay") || containsIdentifier(code, "uCamForward");
+		size_t verPos = findVersionDirective(code);
 		const char* vertSrc = VERTEX_SHADER_120_SRC;
 
 		if (isShadertoy) {
 			// Strip any #version line from a raw Shadertoy snippet so our 330 header stays on line 1.
-			size_t vpos = src.find("#version");
-			if (vpos != std::string::npos) {
-				size_t nl = src.find('\n', vpos);
-				if (nl != std::string::npos) src.erase(vpos, nl - vpos + 1);
+			if (verPos != std::string::npos) {
+				size_t nl = src.find('\n', verPos);
+				if (nl != std::string::npos) src.erase(verPos, nl - verPos + 1);
+				else src.erase(verPos);
 			}
 			src = std::string(SHADERTOY_HEADER_SRC) + src + std::string(SHADERTOY_FOOTER_SRC);
 			vertSrc = VERTEX_SHADER_330_SRC;
-		} else if (usesGLSL330(src)) {
-			vertSrc = VERTEX_SHADER_330_SRC;
-		} else if (src.find("#version") == std::string::npos) {
+		} else if (verPos != std::string::npos) {
+			int ver = atoi(code.c_str() + verPos + 8);
+			if (ver >= 150) vertSrc = VERTEX_SHADER_330_SRC;
+		} else {
 			src = "#version 120\n" + src;
 		}
 
@@ -579,20 +769,36 @@ static void scanShaderDir(const char* dir, const char* namePrefix) {
 		entry.path = fullPath;
 		entry.program = prog;
 		entry.isShadertoy = isShadertoy;
+		entry.project2D = false;
+		entry.resIsVec3 = false;
 		populateUniforms(entry);
+
+		// Skip feedback shaders cleanly if FBOs or projection shader are unavailable,
+		// instead of silently feeding gAudioTex as uPrevFrame.
+		if (entry.usesFeedback && (!gFboReady || !gProjectProg)) {
+			glfn.glDeleteProgram(prog);
+			print("MarmaladeSkies: skipping feedback shader %s (FBO unavailable).", entry.name.c_str());
+			continue;
+		}
+
+		// Route unmodified 2D Shadertoy shaders (not reading vRay) through the 3D sky dome projection.
+		entry.project2D = (isShadertoy && !uses3DRay && !entry.usesFeedback && gFboReady && gProjectProg);
 		gShaders.push_back(entry);
 	}
 }
 
 static void loadAllShaders(bool announce) {
-	if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
+	if (gDesiredShaderName.empty() && gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
 		gDesiredShaderName = gShaders[gCurrentShader].name;
 
 	clearShaders(true);
 
-	// Load main shaders first, then legacy shaders under plugins\MarmaladeSkies\legacy
-	scanShaderDir("plugins\\MarmaladeSkies", "");
-	scanShaderDir("plugins\\MarmaladeSkies\\legacy", "legacy/");
+	std::string mainDir, legacyDir;
+	resolveShaderDirs(mainDir, legacyDir);
+
+	// Load main shaders first, then legacy shaders under <dllDir>\MarmaladeSkies\legacy
+	scanShaderDir(mainDir.c_str(), "");
+	scanShaderDir(legacyDir.c_str(), "legacy/");
 
 	if (gShaders.empty()) {
 		GLuint prog = linkProgram(VERTEX_SHADER_120_SRC, FALLBACK_SKY_SRC, "builtin_aurora");
@@ -601,27 +807,33 @@ static void loadAllShaders(bool announce) {
 			entry.name = "builtin_aurora";
 			entry.program = prog;
 			entry.isShadertoy = false;
+			entry.project2D = false;
+			entry.resIsVec3 = false;
 			populateUniforms(entry);
 			gShaders.push_back(entry);
 		}
 		if (announce)
-			print("MarmaladeSkies: no .frag files in plugins\\MarmaladeSkies\\, using built-in shader.");
+			print("MarmaladeSkies: no .frag files in %s, using built-in shader.", mainDir.c_str());
 	} else if (announce) {
 		char countBuf[32];
 		snprintf(countBuf, sizeof(countBuf), "%d", (int)gShaders.size());
-		print("MarmaladeSkies: loaded %s shaders from plugins\\MarmaladeSkies\\", countBuf);
+		print("MarmaladeSkies: loaded %s shaders from %s", countBuf, mainDir.c_str());
 	}
 
 	gCurrentShader = 0;
+	bool foundDesired = false;
 	if (!gDesiredShaderName.empty()) {
 		for (int i = 0; i < (int)gShaders.size(); i++) {
 			if (_stricmp(gShaders[i].name.c_str(), gDesiredShaderName.c_str()) == 0) {
 				gCurrentShader = i;
+				foundDesired = true;
 				break;
 			}
 		}
 	}
-	if (!gShaders.empty())
+	// Preserve gDesiredShaderName on a syntax-error reload so fixing the shader and
+	// running Reload() returns straight back to it.
+	if (!foundDesired && gDesiredShaderName.empty() && !gShaders.empty())
 		gDesiredShaderName = gShaders[gCurrentShader].name;
 	gEverLoaded = true;
 }
@@ -631,13 +843,22 @@ static bool createFboPool(GLenum internalFmt, GLenum pixelType) {
 	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
 	GLint prevTex = 0;
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+	GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+	GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+	glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+	GLfloat prevClearCol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearCol);
 
-	for (int i = 0; i < 3; i++)
+	glDisable(GL_SCISSOR_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+
+	for (int i = 0; i < FBO_SLOTS; i++)
 		gFboTex[i] = TEX_ID_FBO_BASE + (GLuint)i;
-	glfn.glGenFramebuffers(3, gFbo);
+	glfn.glGenFramebuffers(FBO_SLOTS, gFbo);
 
 	bool ok = true;
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < FBO_SLOTS; i++) {
 		glBindTexture(GL_TEXTURE_2D, gFboTex[i]);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -651,18 +872,22 @@ static bool createFboPool(GLenum internalFmt, GLenum pixelType) {
 			ok = false;
 			break;
 		}
-		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
 	}
 
+	glClearColor(prevClearCol[0], prevClearCol[1], prevClearCol[2], prevClearCol[3]);
+	glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+	if (prevScissor) glEnable(GL_SCISSOR_TEST);
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
 
 	if (!ok) {
-		glfn.glDeleteFramebuffers(3, gFbo);
-		glDeleteTextures(3, gFboTex);
-		gFbo[0] = gFbo[1] = gFbo[2] = 0;
-		gFboTex[0] = gFboTex[1] = gFboTex[2] = 0;
+		glfn.glDeleteFramebuffers(FBO_SLOTS, gFbo);
+		glDeleteTextures(FBO_SLOTS, gFboTex);
+		for (int i = 0; i < FBO_SLOTS; i++) {
+			gFbo[i] = 0;
+			gFboTex[i] = 0;
+		}
 	}
 	return ok;
 }
@@ -670,9 +895,11 @@ static bool createFboPool(GLenum internalFmt, GLenum pixelType) {
 static void initFeedbackFbos() {
 	gFboReady = false;
 	gFboHdr = false;
-	gPingSlot = 0;
-	gPongSlot = 1;
-	gFreezeSlot = 2;
+	gPairPing[0] = 0; gPairPong[0] = 1;
+	gPairPing[1] = 2; gPairPong[1] = 3;
+	gActivePair = 0;
+	gPrevPair = 1;
+	gPendingFboClearMask = 0;
 	if (!glfn.hasFbo) return;
 
 	// Prefer 16-bit half-float HDR FBOs (eliminates 8-bit dark trail banding).
@@ -685,21 +912,30 @@ static void initFeedbackFbos() {
 	}
 }
 
-static void clearFboSlot(int slot) {
-	if (!gFboReady || slot < 0 || slot > 2) return;
-	GLint prevFbo = 0;
-	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
-	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[slot]);
+static void queuePairClear(int pair) {
+	if (pair < 0 || pair > 1) return;
+	gPendingFboClearMask |= (1u << gPairPing[pair]) | (1u << gPairPong[pair]);
+}
+
+// Executed ONLY inside renderMarmaladeSkies() after OpenGL state is saved and
+// GL_SCISSOR_TEST is disabled / GL_COLOR_WRITEMASK is all-true.
+static void flushPendingFboClears(GLint prevFbo) {
+	if (!gFboReady || gPendingFboClearMask == 0) {
+		gPendingFboClearMask = 0;
+		return;
+	}
 	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-	glClear(GL_COLOR_BUFFER_BIT);
+	for (int i = 0; i < FBO_SLOTS; i++) {
+		if (gPendingFboClearMask & (1u << i)) {
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[i]);
+			glClear(GL_COLOR_BUFFER_BIT);
+		}
+	}
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+	gPendingFboClearMask = 0;
 }
 
-static void clearActiveFeedbackFbos() {
-	clearFboSlot(gPingSlot);
-	clearFboSlot(gPongSlot);
-}
-
+// Pure CPU state update — safe to call from console commands or AutoCycle (no GL calls!).
 static void switchToShader(int newIdx) {
 	if (gShaders.empty()) return;
 	newIdx = ((newIdx % (int)gShaders.size()) + (int)gShaders.size()) % (int)gShaders.size();
@@ -710,19 +946,14 @@ static void switchToShader(int newIdx) {
 	if (gFadeSec > 0.01f && gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size()) {
 		gPrevShader = gCurrentShader;
 		gFadeT = 0.0f;
-		gPrevFrozenFeedback = gShaders[gPrevShader].usesFeedback;
-		if (gPrevFrozenFeedback) {
-			// Freeze the outgoing feedback shader's latest frame in gFreezeSlot without copying!
-			int tmp = gFreezeSlot;
-			gFreezeSlot = gPingSlot;
-			gPingSlot = tmp;
-		}
-		clearActiveFeedbackFbos();
+		// Hand the outgoing shader its live FBO pair and switch the incoming shader to the other pair.
+		gPrevPair = gActivePair;
+		gActivePair = 1 - gActivePair;
+		queuePairClear(gActivePair);
 	} else {
 		gPrevShader = -1;
 		gFadeT = 1.0f;
-		gPrevFrozenFeedback = false;
-		clearActiveFeedbackFbos();
+		queuePairClear(gActivePair);
 	}
 	gCurrentShader = newIdx;
 	gDesiredShaderName = gShaders[gCurrentShader].name;
@@ -733,46 +964,66 @@ static bool ensureGLReady() {
 	if (!curCtx) return false;
 
 	if (curCtx != gLastCtx) {
-		// Preserve the currently selected shader name before wiping the dead context's programs.
 		if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
 			gDesiredShaderName = gShaders[gCurrentShader].name;
 
 		clearShaders(false);
 		gAudioTex = 0;
 		gProjectProg = 0;
-		gFbo[0] = gFbo[1] = gFbo[2] = 0;
-		gFboTex[0] = gFboTex[1] = gFboTex[2] = 0;
+		for (int i = 0; i < FBO_SLOTS; i++) {
+			gFbo[i] = 0;
+			gFboTex[i] = 0;
+		}
 		gFboReady = false;
 		gFboHdr = false;
 		gGlReady = false;
 		gLastCtx = curCtx;
 
+		const char* ver = (const char*)glGetString(GL_VERSION);
+		const char* ren = (const char*)glGetString(GL_RENDERER);
+		gGlVersionStr = ver ? ver : "?";
+		gGlRendererStr = ren ? ren : "";
+
 		if (!loadGLFuncs()) {
-			const char* ver = (const char*)glGetString(GL_VERSION);
-			print("MarmaladeSkies: OpenGL shaders unavailable (GL %s).", ver ? ver : "?");
+			print("MarmaladeSkies: OpenGL shaders unavailable (GL %s).", gGlVersionStr.c_str());
 			return false;
 		}
 
 		// Create 512x2 audio texture using our reserved high-range texture ID
 		// (avoids colliding with Tribes 1.40's low texture IDs).
-		GLint prevTex = 0;
+		GLint prevTex = 0, prevAlign = 4, prevRowLen = 0, prevSkipPix = 0, prevSkipRows = 0;
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+		glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlign);
+		glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLen);
+		glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPix);
+		glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
+
 		gAudioTex = TEX_ID_AUDIO;
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 		unsigned char zero[2 * 512];
 		memset(zero, 0, sizeof(zero));
 		memset(zero + 512, 128, 512);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 512, 2, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, zero);
+
+		glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlign);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLen);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPix);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
 
 		gProjectProg = linkProgram(VERTEX_SHADER_120_SRC, PROJECT_SHADER_SRC, "project_fbo");
 		if (gProjectProg) {
 			gProjLocTex = glfn.glGetUniformLocation(gProjectProg, "uTex");
 			gProjLocMode = glfn.glGetUniformLocation(gProjectProg, "uProjection");
+			gProjLocHdr = glfn.glGetUniformLocation(gProjectProg, "uHdr");
 			gProjLocAlpha = glfn.glGetUniformLocation(gProjectProg, "uAlpha");
 			gProjLocHaze = glfn.glGetUniformLocation(gProjectProg, "uHazeColor");
 			gProjLocHorizon = glfn.glGetUniformLocation(gProjectProg, "uHorizonBlend");
@@ -783,14 +1034,15 @@ static bool ensureGLReady() {
 
 		initFeedbackFbos();
 		loadAllShaders(!gEverLoaded);
-		gAudio.start(gExcludeGameAudio);
+		if (gEnabled) gAudio.start(gExcludeGameAudio);
 		gGlReady = true;
 	}
 
 	if (gReloadPending) {
 		gReloadPending = false;
 		loadAllShaders(true);
-		clearActiveFeedbackFbos();
+		queuePairClear(0);
+		queuePairClear(1);
 	}
 
 	return gGlReady && !gShaders.empty();
@@ -814,10 +1066,20 @@ static void mulRowMat3(const float* m, float x, float y, float z, float out[3]) 
 static void setBlendState(float alphaVal, bool forceAlphaBlend) {
 	if (gBlendMode == 1) {
 		glEnable(GL_BLEND);
-		glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+		if (glfn.glBlendColor) {
+			glfn.glBlendColor(0.0f, 0.0f, 0.0f, alphaVal);
+			glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE);
+		} else {
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+		}
 	} else if (forceAlphaBlend || alphaVal < 0.999f) {
 		glEnable(GL_BLEND);
-		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		if (glfn.glBlendColor) {
+			glfn.glBlendColor(0.0f, 0.0f, 0.0f, alphaVal);
+			glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+		} else {
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		}
 	} else {
 		glDisable(GL_BLEND);
 	}
@@ -826,22 +1088,31 @@ static void setBlendState(float alphaVal, bool forceAlphaBlend) {
 static void bindShaderUniforms(const ShaderEntry& sh, float dt, float resW, float resH,
 	float alphaVal, const float camFwd[3], const float camRight[3], const float camUp[3],
 	const float haze[3]) {
-	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, gElapsed);
+	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, (float)gElapsed);
 	if (sh.locTimeDelta >= 0) glfn.glUniform1f(sh.locTimeDelta, dt);
 	if (sh.locFrame >= 0) glfn.glUniform1i(sh.locFrame, gFrameCounter);
 	if (sh.locRes >= 0) {
-		if (sh.isShadertoy)
+		if (sh.resIsVec3)
 			glfn.glUniform3f(sh.locRes, resW, resH, 1.0f);
 		else
 			glfn.glUniform2f(sh.locRes, resW, resH);
 	}
 	if (sh.locMouse >= 0 && glfn.glUniform4f) glfn.glUniform4f(sh.locMouse, 0.0f, 0.0f, 0.0f, 0.0f);
+	if (sh.locDate >= 0 && glfn.glUniform4f) {
+		SYSTEMTIME st;
+		GetLocalTime(&st);
+		float secs = (float)(st.wHour * 3600 + st.wMinute * 60 + st.wSecond) + (float)st.wMilliseconds * 0.001f;
+		glfn.glUniform4f(sh.locDate, (float)st.wYear, (float)(st.wMonth - 1), (float)st.wDay, secs);
+	}
+	if (sh.locSampleRate >= 0) glfn.glUniform1f(sh.locSampleRate, (float)gSnap.sampleRate);
 	if (sh.locChanRes >= 0 && glfn.glUniform3fv) {
-		static const float cres[12] = {
+		const float ch1 = sh.usesFeedback ? (float)FBO_SIZE : 0.0f;
+		const float ch1z = sh.usesFeedback ? 1.0f : 0.0f;
+		const float cres[12] = {
 			512.0f, 2.0f, 1.0f,
-			(float)FBO_SIZE, (float)FBO_SIZE, 1.0f,
-			1.0f, 1.0f, 1.0f,
-			1.0f, 1.0f, 1.0f
+			ch1, ch1, ch1z,
+			0.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 0.0f
 		};
 		glfn.glUniform3fv(sh.locChanRes, 4, cres);
 	}
@@ -851,10 +1122,10 @@ static void bindShaderUniforms(const ShaderEntry& sh, float dt, float resW, floa
 	if (sh.locTreble >= 0) glfn.glUniform1f(sh.locTreble, gSnap.treble);
 	if (sh.locEnergy >= 0) glfn.glUniform1f(sh.locEnergy, gSnap.energy);
 	if (sh.locBeat >= 0) glfn.glUniform1f(sh.locBeat, gSnap.beat);
-	if (sh.locBassTime >= 0) glfn.glUniform1f(sh.locBassTime, gSnap.bassTime * gSpeed);
-	if (sh.locMidTime >= 0) glfn.glUniform1f(sh.locMidTime, gSnap.midTime * gSpeed);
-	if (sh.locTrebleTime >= 0) glfn.glUniform1f(sh.locTrebleTime, gSnap.trebleTime * gSpeed);
-	if (sh.locBeatTime >= 0) glfn.glUniform1f(sh.locBeatTime, gSnap.beatTime * gSpeed);
+	if (sh.locBassTime >= 0) glfn.glUniform1f(sh.locBassTime, gSnap.bassTime);
+	if (sh.locMidTime >= 0) glfn.glUniform1f(sh.locMidTime, gSnap.midTime);
+	if (sh.locTrebleTime >= 0) glfn.glUniform1f(sh.locTrebleTime, gSnap.trebleTime);
+	if (sh.locBeatTime >= 0) glfn.glUniform1f(sh.locBeatTime, gSnap.beatTime);
 	if (sh.locHazeColor >= 0) glfn.glUniform3f(sh.locHazeColor, haze[0], haze[1], haze[2]);
 	if (sh.locHorizonBlend >= 0) glfn.glUniform1f(sh.locHorizonBlend, gHorizonBlend);
 	if (sh.locAlpha >= 0) glfn.glUniform1f(sh.locAlpha, alphaVal);
@@ -863,7 +1134,7 @@ static void bindShaderUniforms(const ShaderEntry& sh, float dt, float resW, floa
 	if (sh.locCamUp >= 0) glfn.glUniform3f(sh.locCamUp, camUp[0], camUp[1], camUp[2]);
 }
 
-static void drawProjectedTexture(GLuint texId, float alphaVal, bool forceBlend,
+static void drawProjectedTexture(GLuint texId, bool useHdrTonemap, float alphaVal, bool forceBlend,
 	const float camFwd[3], const float camRight[3], const float camUp[3], const float haze[3]) {
 	if (!gProjectProg) return;
 	setBlendState(alphaVal, forceBlend);
@@ -872,6 +1143,7 @@ static void drawProjectedTexture(GLuint texId, float alphaVal, bool forceBlend,
 	glfn.glUseProgram(gProjectProg);
 	if (gProjLocTex >= 0) glfn.glUniform1i(gProjLocTex, 0);
 	if (gProjLocMode >= 0) glfn.glUniform1i(gProjLocMode, gProjection);
+	if (gProjLocHdr >= 0) glfn.glUniform1i(gProjLocHdr, useHdrTonemap ? 1 : 0);
 	if (gProjLocAlpha >= 0) glfn.glUniform1f(gProjLocAlpha, alphaVal);
 	if (gProjLocHaze >= 0) glfn.glUniform3f(gProjLocHaze, haze[0], haze[1], haze[2]);
 	if (gProjLocHorizon >= 0) glfn.glUniform1f(gProjLocHorizon, gHorizonBlend);
@@ -881,35 +1153,54 @@ static void drawProjectedTexture(GLuint texId, float alphaVal, bool forceBlend,
 	drawFullscreenQuad();
 }
 
-static void renderShaderPass(const ShaderEntry& sh, float dt, const GLint vp[4], GLint prevFbo,
+static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const GLint vp[4], GLint prevFbo,
 	float alphaVal, bool forceBlend, const float camFwd[3], const float camRight[3],
 	const float camUp[3], const float haze[3]) {
 	if (!sh.program) return;
 
 	if (sh.usesFeedback && gFboReady && gProjectProg) {
-		// Pass 1: update HDR ping-pong FBO
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[gPongSlot]);
+		// Pass 1: update HDR ping-pong FBO on this shader's dedicated pair
+		int& ping = gPairPing[fboPair];
+		int& pong = gPairPong[fboPair];
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[pong]);
 		glViewport(0, 0, FBO_SIZE, FBO_SIZE);
 		glDisable(GL_BLEND);
 
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
 		glfn.glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, gFboTex[gPingSlot]);
+		glBindTexture(GL_TEXTURE_2D, gFboTex[ping]);
 
 		glfn.glUseProgram(sh.program);
 		bindShaderUniforms(sh, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
 		glfn.glUniform1i(sh.locPrevFrame, 1);
 		drawFullscreenQuad();
 
-		int tmp = gPingSlot;
-		gPingSlot = gPongSlot;
-		gPongSlot = tmp;
+		int tmp = ping;
+		ping = pong;
+		pong = tmp;
 
-		// Pass 2: project HDR FBO onto 3D sky
+		// Pass 2: project FBO onto 3D sky (ACES tonemap only when FBO is actually HDR)
 		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 		glViewport(vp[0], vp[1], vp[2], vp[3]);
-		drawProjectedTexture(gFboTex[gPingSlot], alphaVal, forceBlend, camFwd, camRight, camUp, haze);
+		drawProjectedTexture(gFboTex[ping], gFboHdr, alphaVal, forceBlend, camFwd, camRight, camUp, haze);
+	} else if (sh.project2D && gFboReady && gProjectProg) {
+		// Pass 1: render 2D Shadertoy into FBO
+		int slot = gPairPong[fboPair];
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[slot]);
+		glViewport(0, 0, FBO_SIZE, FBO_SIZE);
+		glDisable(GL_BLEND);
+
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, gAudioTex);
+		glfn.glUseProgram(sh.program);
+		bindShaderUniforms(sh, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
+		drawFullscreenQuad();
+
+		// Pass 2: wrap onto 3D sky dome (Shadertoy output is already LDR, skip ACES)
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+		glViewport(vp[0], vp[1], vp[2], vp[3]);
+		drawProjectedTexture(gFboTex[slot], false, alphaVal, forceBlend, camFwd, camRight, camUp, haze);
 	} else {
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
@@ -920,18 +1211,12 @@ static void renderShaderPass(const ShaderEntry& sh, float dt, const GLint vp[4],
 	}
 }
 
-static void renderMarmaladeSkies(char* surface, char* camera) {
+static void renderMarmaladeSkies(char* camera) {
 	if (!ensureGLReady()) return;
 
 	// Perspective camera only (type == 0 at +0x04; 1 is ortho commander map)
 	if (!camera || *(int*)(camera + 0x04) != 0) return;
 
-	// Read live map haze color stored by GFXSurface::setHazeColor at surface + 0x30..0x38
-	if (surface) {
-		gMapHaze[0] = *(const float*)(surface + 0x30);
-		gMapHaze[1] = *(const float*)(surface + 0x34);
-		gMapHaze[2] = *(const float*)(surface + 0x38);
-	}
 	const float* activeHaze = gCustomHazeOn ? gCustomHaze : gMapHaze;
 
 	// Read TS::Camera fields (verified against Tribes 1.40 buildProjectionMatrix & screenToWorldRay)
@@ -948,7 +1233,7 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	mulRowMat3(m, fWsX, 0.0f,  0.0f, camRight);
 	mulRowMat3(m, 0.0f, 0.0f,  fWsY, camUp);
 
-	// Step timers
+	// Step timers in double precision so high-FPS accumulation never stalls
 	if (!gTimerInit) {
 		QueryPerformanceFrequency(&gFreq);
 		QueryPerformanceCounter(&gLastTime);
@@ -956,15 +1241,16 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	}
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
-	float dt = (float)((double)(now.QuadPart - gLastTime.QuadPart) / (double)gFreq.QuadPart);
+	double dt = (double)(now.QuadPart - gLastTime.QuadPart) / (double)gFreq.QuadPart;
 	gLastTime = now;
-	if (dt < 0.0f) dt = 0.0f;
-	if (dt > 0.1f) dt = 0.1f;
-	gElapsed += dt * gSpeed;
+	if (dt < 0.0) dt = 0.0;
+	if (dt > 0.1) dt = 0.1;
+	float fdt = (float)dt;
+	gElapsed += dt * (double)gSpeed;
 	gFrameCounter++;
 
 	if (gAutoCycleSec > 0.0f && gShaders.size() > 1) {
-		gAutoCycleAccum += dt;
+		gAutoCycleAccum += fdt;
 		if (gAutoCycleAccum >= gAutoCycleSec) {
 			switchToShader(gCurrentShader + 1);
 		}
@@ -972,22 +1258,21 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 
 	if (gFadeT < 1.0f) {
 		if (gFadeSec > 0.01f)
-			gFadeT += dt / gFadeSec;
+			gFadeT += fdt / gFadeSec;
 		else
 			gFadeT = 1.0f;
 		if (gFadeT >= 1.0f) {
 			gFadeT = 1.0f;
 			gPrevShader = -1;
-			gPrevFrozenFeedback = false;
 		}
 	}
 
-	gAudio.updateSnapshot(dt, gGain, gSnap);
+	gAudio.updateSnapshot(dt, gGain, gSpeed, gSnap);
 
 	if (gCurrentShader < 0 || gCurrentShader >= (int)gShaders.size())
 		gCurrentShader = 0;
 
-	// Explicitly save only the OpenGL state we touch (faster and avoids AMD driver quirks
+	// Explicitly save all OpenGL state we touch or depend on (avoids AMD driver quirks
 	// with glPushAttrib(GL_ALL_ATTRIB_BITS) + FBOs/shaders).
 	GLboolean prevDepthTest = glIsEnabled(GL_DEPTH_TEST);
 	GLboolean prevDepthMask = GL_TRUE;
@@ -996,14 +1281,27 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	GLboolean prevLighting = glIsEnabled(GL_LIGHTING);
 	GLboolean prevFog = glIsEnabled(GL_FOG);
 	GLboolean prevAlphaTest = glIsEnabled(GL_ALPHA_TEST);
+	GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+	GLboolean prevStencil = glIsEnabled(GL_STENCIL_TEST);
+	GLboolean prevColorMask[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+	glGetBooleanv(GL_COLOR_WRITEMASK, prevColorMask);
+	GLint prevPolyMode[2] = { GL_FILL, GL_FILL };
+	glGetIntegerv(GL_POLYGON_MODE, prevPolyMode);
+	GLfloat prevClearCol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	glGetFloatv(GL_COLOR_CLEAR_VALUE, prevClearCol);
+
 	GLboolean prevBlend = glIsEnabled(GL_BLEND);
 	GLint prevBlendSrc = GL_SRC_ALPHA, prevBlendDst = GL_ONE_MINUS_SRC_ALPHA;
 	glGetIntegerv(GL_BLEND_SRC, &prevBlendSrc);
 	glGetIntegerv(GL_BLEND_DST, &prevBlendDst);
-	GLint prevMatrixMode = GL_MODELVIEW;
-	glGetIntegerv(GL_MATRIX_MODE, &prevMatrixMode);
-	GLint prevUnpackAlign = 4;
+	GLfloat prevBlendCol[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	if (glfn.glBlendColor) glGetFloatv(GL_BLEND_COLOR, prevBlendCol);
+
+	GLint prevUnpackAlign = 4, prevUnpackRowLen = 0, prevUnpackSkipPix = 0, prevUnpackSkipRows = 0;
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpackAlign);
+	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevUnpackRowLen);
+	glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevUnpackSkipPix);
+	glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevUnpackSkipRows);
 
 	GLint prevProgram = 0;
 	glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -1024,47 +1322,58 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	GLint vp[4] = { 0, 0, 1, 1 };
 	glGetIntegerv(GL_VIEWPORT, vp);
 
-	glMatrixMode(GL_PROJECTION);
-	glPushMatrix();
-	glLoadIdentity();
-	glMatrixMode(GL_MODELVIEW);
-	glPushMatrix();
-	glLoadIdentity();
-
-	// Upload audio texture on unit 0
-	glfn.glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, gAudioTex);
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, gSnap.tex);
-	glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
-
+	// Set clean state before any FBO clears or draws
 	glDisable(GL_DEPTH_TEST);
 	glDepthMask(GL_FALSE);
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_LIGHTING);
 	glDisable(GL_FOG);
 	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+	// Perform any deferred FBO clears safely inside our saved GL state
+	flushPendingFboClears(prevFbo);
+
+	// Upload audio texture on unit 0 with clean unpack state
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, gAudioTex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, gSnap.tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, prevUnpackRowLen);
+	glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevUnpackSkipPix);
+	glPixelStorei(GL_UNPACK_SKIP_ROWS, prevUnpackSkipRows);
 
 	bool crossfading = (gFadeT < 1.0f && gPrevShader >= 0 && gPrevShader < (int)gShaders.size());
 	if (crossfading) {
 		float w = gFadeT * gFadeT * (3.0f - 2.0f * gFadeT); // smoothstep crossfade
-		bool opaqueNormal = (gBlendMode == 0 && gAlpha >= 0.999f);
-		float outAlpha = opaqueNormal ? 1.0f : gAlpha * (1.0f - w);
-		float inAlpha = opaqueNormal ? w : gAlpha * w;
-
-		// Render outgoing shader
-		if (gPrevFrozenFeedback && gFboReady) {
-			drawProjectedTexture(gFboTex[gFreezeSlot], outAlpha, !opaqueNormal, camFwd, camRight, camUp, activeHaze);
+		float outAlpha, inAlpha;
+		if (gBlendMode == 1) {
+			outAlpha = gAlpha * (1.0f - w);
+			inAlpha = gAlpha * w;
 		} else {
-			renderShaderPass(gShaders[gPrevShader], dt, vp, prevFbo, outAlpha, !opaqueNormal,
-				camFwd, camRight, camUp, activeHaze);
+			// Exact two-pass normal blend: (1 - gAlpha)*Bg + gAlpha*((1 - w)*Out + w*In)
+			inAlpha = gAlpha * w;
+			float denom = 1.0f - inAlpha;
+			outAlpha = (denom > 1e-5f) ? (gAlpha * (1.0f - w) / denom) : 1.0f;
 		}
+		bool opaqueFirstPass = (gBlendMode == 0 && outAlpha >= 0.999f);
+
+		// Render outgoing shader live on its own FBO pair
+		renderShaderPass(gShaders[gPrevShader], gPrevPair, fdt, vp, prevFbo, outAlpha, !opaqueFirstPass,
+			camFwd, camRight, camUp, activeHaze);
 
 		// Blend incoming shader smoothly on top
-		renderShaderPass(gShaders[gCurrentShader], dt, vp, prevFbo, inAlpha, true,
+		renderShaderPass(gShaders[gCurrentShader], gActivePair, fdt, vp, prevFbo, inAlpha, true,
 			camFwd, camRight, camUp, activeHaze);
 	} else {
-		renderShaderPass(gShaders[gCurrentShader], dt, vp, prevFbo, gAlpha, false,
+		renderShaderPass(gShaders[gCurrentShader], gActivePair, fdt, vp, prevFbo, gAlpha, false,
 			camFwd, camRight, camUp, activeHaze);
 	}
 
@@ -1079,12 +1388,12 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex0);
 	glfn.glActiveTexture((GLenum)prevActiveTex);
 
-	glMatrixMode(GL_MODELVIEW);
-	glPopMatrix();
-	glMatrixMode(GL_PROJECTION);
-	glPopMatrix();
-	glMatrixMode((GLenum)prevMatrixMode);
-
+	glClearColor(prevClearCol[0], prevClearCol[1], prevClearCol[2], prevClearCol[3]);
+	glPolygonMode(GL_FRONT, (GLenum)prevPolyMode[0]);
+	glPolygonMode(GL_BACK, (GLenum)prevPolyMode[1]);
+	glColorMask(prevColorMask[0], prevColorMask[1], prevColorMask[2], prevColorMask[3]);
+	if (prevStencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+	if (prevScissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
 	if (prevDepthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
 	glDepthMask(prevDepthMask);
 	if (prevCull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
@@ -1093,6 +1402,7 @@ static void renderMarmaladeSkies(char* surface, char* camera) {
 	if (prevAlphaTest) glEnable(GL_ALPHA_TEST); else glDisable(GL_ALPHA_TEST);
 	if (prevBlend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
 	glBlendFunc((GLenum)prevBlendSrc, (GLenum)prevBlendDst);
+	if (glfn.glBlendColor) glfn.glBlendColor(prevBlendCol[0], prevBlendCol[1], prevBlendCol[2], prevBlendCol[3]);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1103,24 +1413,39 @@ static SkyRenderFn gOrigSkyRender = NULL;
 static void __fastcall hookSkyRender(void* self, void* /*edx*/, void* rc) {
 	gOrigSkyRender(self, rc);
 
-	if (!gEnabled || !rc) return;
+	if (!rc) return;
 
 	// Verify this is the OpenGL GFXSurface (same check as StarFix140).
 	char* surface = *(char**)rc;
 	void* setter = surface ? (*(void***)surface)[0x144 / 4] : NULL;
 	if (setter != SET_DEPTH_MODE) return;
 
-	// Apply optional custom fog/haze color via GFXSurface::setHazeColor (zero inline patches!)
-	if (gCustomHazeOn) {
+	// Explicitly restore the saved map haze if ResetHaze() or Disable() requested it.
+	if (gResetHazePending) {
+		gResetHazePending = false;
+		if (gHaveMapHaze) {
+			setSurfaceHazeColor(surface, gMapHaze);
+		}
+	}
+
+	if (!gEnabled) return;
+
+	// Capture live map haze BEFORE applying any custom haze override so gMapHaze stays true.
+	if (!gCustomHazeOn) {
+		gMapHaze[0] = *(const float*)(surface + 0x30);
+		gMapHaze[1] = *(const float*)(surface + 0x34);
+		gMapHaze[2] = *(const float*)(surface + 0x38);
+		gHaveMapHaze = true;
+	} else {
 		setSurfaceHazeColor(surface, gCustomHaze);
 	}
 
 	char* camera = *((char**)rc + 1);
-	renderMarmaladeSkies(surface, camera);
+	renderMarmaladeSkies(camera);
 }
 
 // ---------------------------------------------------------------------------------------
-// Console commands.
+// Console commands (never call OpenGL directly!).
 
 static void announceCurrentShader() {
 	if (gShaders.empty()) {
@@ -1128,29 +1453,39 @@ static void announceCurrentShader() {
 		return;
 	}
 	const ShaderEntry& s = gShaders[gCurrentShader];
-	const char* tag = s.usesFeedback ? " (feedback)" : (s.isShadertoy ? " (shadertoy)" : " (3D)");
-	char idx[48];
+	const char* tag = s.usesFeedback ? " (feedback)" :
+		(s.project2D ? " (shadertoy 2D->dome)" : (s.isShadertoy ? " (shadertoy 3D)" : " (3D)"));
+	char idx[56];
 	snprintf(idx, sizeof(idx), "[%d/%d]%s", gCurrentShader + 1, (int)gShaders.size(), tag);
 	print("MarmaladeSkies: %s %s", s.name.c_str(), idx);
 }
 
+static void setEnabledState(bool enable) {
+	gEnabled = enable;
+	setVariable("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
+	if (gEnabled) {
+		gResetHazePending = false;
+		if (gGlReady) gAudio.start(gExcludeGameAudio);
+	} else {
+		if (gCustomHazeOn) gResetHazePending = true;
+		gAudio.stop();
+	}
+}
+
 static const char* __cdecl cmdEnable(void*, int, int, const char**) {
-	gEnabled = true;
-	setVariable("MarmaladeSkies::Enabled", "True");
+	setEnabledState(true);
 	print("MarmaladeSkies: enabled");
 	return "True";
 }
 
 static const char* __cdecl cmdDisable(void*, int, int, const char**) {
-	gEnabled = false;
-	setVariable("MarmaladeSkies::Enabled", "False");
+	setEnabledState(false);
 	print("MarmaladeSkies: disabled");
 	return "True";
 }
 
 static const char* __cdecl cmdToggle(void*, int, int, const char**) {
-	gEnabled = !gEnabled;
-	setVariable("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
+	setEnabledState(!gEnabled);
 	print("MarmaladeSkies: %s", gEnabled ? "enabled" : "disabled");
 	return gEnabled ? "True" : "False";
 }
@@ -1170,10 +1505,11 @@ static const char* __cdecl cmdPrev(void*, int, int, const char**) {
 }
 
 static const char* __cdecl cmdRandom(void*, int, int, const char**) {
-	if (gShaders.size() <= 1) return "False";
+	const int n = (int)gShaders.size();
+	if (n <= 1) return "False";
 	unsigned int seed = GetTickCount() ^ (unsigned int)(gFrameCounter * 2654435761u);
-	int next = (int)(seed % (unsigned int)gShaders.size());
-	if (next == gCurrentShader) next = (next + 1) % (int)gShaders.size();
+	// Uniform choice across all (n - 1) shaders other than gCurrentShader.
+	int next = (gCurrentShader + 1 + (int)(seed % (unsigned int)(n - 1))) % n;
 	switchToShader(next);
 	announceCurrentShader();
 	return gShaders[gCurrentShader].name.c_str();
@@ -1213,19 +1549,27 @@ static const char* __cdecl cmdSetFade(void*, int, int argc, const char** argv) {
 
 static const char* __cdecl cmdSetShader(void*, int, int argc, const char** argv) {
 	if (argc != 2 || gShaders.empty()) {
-		print("MarmaladeSkies::SetShader(nameOrIndex)");
+		print("MarmaladeSkies::SetShader(nameOrIndex)  (1-based index matches List())");
 		return "False";
 	}
 	char* endp = NULL;
 	long num = strtol(argv[1], &endp, 10);
-	if (endp && *endp == 0 && num >= 0 && num < (long)gShaders.size()) {
-		switchToShader((int)num);
+	if (endp && *endp == 0 && argv[1][0] != '\0' && num >= 1 && num <= (long)gShaders.size()) {
+		switchToShader((int)(num - 1));
 		announceCurrentShader();
 		return "True";
 	}
+	// Pass 1: exact case-insensitive match
 	for (int i = 0; i < (int)gShaders.size(); i++) {
-		if (_stricmp(gShaders[i].name.c_str(), argv[1]) == 0 ||
-			strstr(gShaders[i].name.c_str(), argv[1]) != NULL) {
+		if (_stricmp(gShaders[i].name.c_str(), argv[1]) == 0) {
+			switchToShader(i);
+			announceCurrentShader();
+			return "True";
+		}
+	}
+	// Pass 2: case-insensitive substring match
+	for (int i = 0; i < (int)gShaders.size(); i++) {
+		if (containsCaseInsensitive(gShaders[i].name.c_str(), argv[1])) {
 			switchToShader(i);
 			announceCurrentShader();
 			return "True";
@@ -1242,7 +1586,7 @@ static const char* __cdecl cmdList(void*, int, int, const char**) {
 	}
 	for (int i = 0; i < (int)gShaders.size(); i++) {
 		char prefix[48];
-		snprintf(prefix, sizeof(prefix), "  %s%d: ", (i == gCurrentShader) ? "* " : "  ", i);
+		snprintf(prefix, sizeof(prefix), "  %s%d: ", (i == gCurrentShader) ? "* " : "  ", i + 1);
 		print("%s%s", prefix, gShaders[i].name.c_str());
 	}
 	snprintf(gResultBuf, sizeof(gResultBuf), "%d", (int)gShaders.size());
@@ -1302,6 +1646,7 @@ static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
 	gCustomHaze[1] = (float)clamp255(atoi(argv[2])) / 255.0f;
 	gCustomHaze[2] = (float)clamp255(atoi(argv[3])) / 255.0f;
 	gCustomHazeOn = true;
+	gResetHazePending = false;
 	snprintf(gResultBuf, sizeof(gResultBuf), "%d %d %d",
 		clamp255(atoi(argv[1])), clamp255(atoi(argv[2])), clamp255(atoi(argv[3])));
 	print("MarmaladeSkies: custom fog/haze = %s", gResultBuf);
@@ -1310,6 +1655,7 @@ static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
 
 static const char* __cdecl cmdResetHaze(void*, int, int, const char**) {
 	gCustomHazeOn = false;
+	gResetHazePending = true;
 	print("MarmaladeSkies: map fog/haze restored");
 	return "True";
 }
@@ -1345,7 +1691,7 @@ static const char* __cdecl cmdSetProjection(void*, int, int argc, const char** a
 	if (m > 2) m = 2;
 	gProjection = m;
 	static const char* names[3] = { "conformal 3D dome", "3D kaleidoscope cube", "screen-space" };
-	print("MarmaladeSkies: feedback projection = %s", names[m]);
+	print("MarmaladeSkies: projection = %s", names[m]);
 	return "True";
 }
 
@@ -1361,15 +1707,16 @@ static const char* __cdecl cmdExcludeGameAudio(void*, int, int argc, const char*
 }
 
 static const char* __cdecl cmdInfo(void*, int, int, const char**) {
-	const char* ver = gLastCtx ? (const char*)glGetString(GL_VERSION) : "not yet rendered";
-	const char* ren = gLastCtx ? (const char*)glGetString(GL_RENDERER) : "";
-	print("MarmaladeSkies %s | GL: %s", VERSION, ver ? ver : "?");
-	if (ren && *ren) print("  Renderer: %s", ren);
-	print("  Audio: %s", gAudio.statusText());
+	const char* ver = gGlVersionStr.empty() ? "not yet rendered" : gGlVersionStr.c_str();
+	print("MarmaladeSkies %s | GL: %s", VERSION, ver);
+	if (!gGlRendererStr.empty()) print("  Renderer: %s", gGlRendererStr.c_str());
+	char audioStatus[128];
+	gAudio.statusText(audioStatus, sizeof(audioStatus));
+	print("  Audio: %s", audioStatus);
 	char stats[160];
 	snprintf(stats, sizeof(stats), "bass=%.2f mid=%.2f treble=%.2f beat=%.2f | FBO=%s | fade=%.1fs horizon=%.2f",
 		gSnap.bass, gSnap.mid, gSnap.treble, gSnap.beat,
-		gFboReady ? (gFboHdr ? "1024 RGBA16F HDR" : "1024 RGBA8") : "off",
+		gFboReady ? (gFboHdr ? "4x1024 RGBA16F HDR" : "4x1024 RGBA8") : "off",
 		gFadeSec, gHorizonBlend);
 	print("  State: %s", stats);
 	announceCurrentShader();
@@ -1408,21 +1755,24 @@ static void addCommands() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Startup (installed safely on the game thread on frame 1, matching xSky).
+// Startup (installed safely on the game thread on frame 1; rasadhlp's autoPluginLoader
+// calls DllMain on a separate thread while the game is already running).
 
 static void* gOldEndFrame = NULL;
 static bool gStarted = false;
 
+static void __stdcall onFrame();
+static void frameHook();
+
 static void setup() {
-	static const BYTE expectedSky[10] = { 0x83, 0xec, 0x1c, 0x56, 0x8b, 0xf1, 0x80, 0x7e, 0x40, 0x00 };
-	if ((DWORD)GetModuleHandleA(NULL) != 0x400000 ||
-		*SKY_RENDER_SLOT != SKY_RENDER_ORIG ||
-		memcmp(SKY_RENDER_ORIG, expectedSky, sizeof(expectedSky)) != 0) {
+	if (!isSupportedTribesExe()) {
 		setVariable("MarmaladeSkies::Loaded", "False");
-		print("MarmaladeSkies: unsupported Tribes.exe or Sky::render already hooked.");
+		print("MarmaladeSkies: unsupported Tribes.exe.");
 		return;
 	}
+	if (*SKY_RENDER_SLOT == (void*)hookSkyRender) return;
 
+	// Chain with whatever is currently in SKY_RENDER_SLOT (e.g. xSky or another hook).
 	gOrigSkyRender = (SkyRenderFn)(*SKY_RENDER_SLOT);
 	DWORD protect = 0;
 	VirtualProtect(SKY_RENDER_SLOT, 4, PAGE_READWRITE, &protect);
@@ -1437,6 +1787,14 @@ static void setup() {
 static void __stdcall onFrame() {
 	if (!gStarted) {
 		gStarted = true;
+		// Unhook ENDFRAME_SLOT cleanly only if no later plugin chained on top of us.
+		if (*ENDFRAME_SLOT == (void*)frameHook) {
+			DWORD protect = 0;
+			if (VirtualProtect(ENDFRAME_SLOT, 4, PAGE_READWRITE, &protect)) {
+				*ENDFRAME_SLOT = gOldEndFrame;
+				VirtualProtect(ENDFRAME_SLOT, 4, protect, &protect);
+			}
+		}
 		addCommands();
 		setup();
 	}
@@ -1453,17 +1811,18 @@ __declspec(naked) static void frameHook() {
 	}
 }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID reserved) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
 	if (reason == DLL_PROCESS_ATTACH) {
-		if ((DWORD)GetModuleHandleA(NULL) != 0x400000) return TRUE;
-		if (*CONSOLE) addCommands();
+		gDllModule = hModule;
+		// Validate exact Tribes.exe signatures before touching any engine memory.
+		if (!isSupportedTribesExe()) return TRUE;
 		DWORD protect = 0;
-		VirtualProtect(ENDFRAME_SLOT, 4, PAGE_READWRITE, &protect);
-		gOldEndFrame = *ENDFRAME_SLOT;
-		*ENDFRAME_SLOT = (void*)frameHook;
-		VirtualProtect(ENDFRAME_SLOT, 4, protect, &protect);
-	} else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
-		gAudio.stop();
+		if (VirtualProtect(ENDFRAME_SLOT, 4, PAGE_READWRITE, &protect)) {
+			gOldEndFrame = *ENDFRAME_SLOT;
+			*ENDFRAME_SLOT = (void*)frameHook;
+			VirtualProtect(ENDFRAME_SLOT, 4, protect, &protect);
+		}
 	}
+	// Do NOT stop gAudio here (loader lock deadlock / teardown hazard; OS reclaims on exit).
 	return TRUE;
 }

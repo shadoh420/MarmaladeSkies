@@ -4,6 +4,8 @@ Audio-reactive GLSL sky plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribe
 
 The plugin reads system audio from Windows through WASAPI loopback. Music from Spotify, a web browser, or any player drives the sky. On Windows 10 21H2 and Windows 11, the plugin excludes audio from `Tribes.exe` by default.
 
+[![MarmaladeSkies showcase](https://img.youtube.com/vi/qJawWEWzt8I/maxresdefault.jpg)](https://youtu.be/qJawWEWzt8I)
+
 ## Install
 
 1. Get `MarmaladeSkies.dll` and the `shaders` folder from [Releases](https://github.com/shadoh420/MarmaladeSkies/releases), or build the DLL with `build.cmd`.
@@ -42,7 +44,7 @@ Six older shaders are in `plugins\MarmaladeSkies\legacy\`. The plugin loads them
 | `MarmaladeSkies::SetAlpha(0..1);` | Set sky opacity. |
 | `MarmaladeSkies::SetBlend(0\|1);` | `0` = normal, `1` = additive. |
 | `MarmaladeSkies::SetGain(f);` / `SetSpeed(f);` | Set audio gain or animation speed (default `1.0`). |
-| `MarmaladeSkies::SetProjection(0\|1\|2);` | For feedback shaders: `0` = 3D dome, `1` = 3D cube, `2` = screen. |
+| `MarmaladeSkies::SetProjection(0\|1\|2);` | For feedback and 2D Shadertoy shaders: `0` = 3D dome, `1` = 3D cube, `2` = screen. |
 | `MarmaladeSkies::ExcludeGameAudio(0\|1);` | Exclude `Tribes.exe` audio (`1` = on, default). |
 | `MarmaladeSkies::Info();` | Show OpenGL version, FBO format, audio status, and current shader. |
 
@@ -50,11 +52,11 @@ Six older shaders are in `plugins\MarmaladeSkies\legacy\`. The plugin loads them
 
 Put `.frag` files in `plugins\MarmaladeSkies\` and run `MarmaladeSkies::Reload();`.
 
-The plugin supports standard GLSL (`void main()`) and Shadertoy (`void mainImage(out vec4 fragColor, in vec2 fragCoord)`). Available inputs:
+The plugin supports standard GLSL (`void main()`) and Shadertoy (`void mainImage(out vec4 fragColor, in vec2 fragCoord)`). Shadertoy shaders that do not read `vRay` project onto the 3D sky dome automatically. Available inputs:
 
 - `vRay` (`vec3`) — world-space camera ray (`+Z` is up)
 - `vUv` (`vec2`), `vNdc` (`vec2`) — screen or FBO coordinates
-- `iTime`, `iTimeDelta`, `iFrame`, `iResolution`, `iMouse`
+- `iTime`, `iTimeDelta`, `iFrame`, `iResolution`, `iMouse`, `iDate`, `iSampleRate`
 - `iChannel0` (`sampler2D`) — `512x2` audio texture (`y=0.25` FFT, `y=0.75` waveform)
 - `uBass`, `uMid`, `uTreble`, `uEnergy`, `uBeat` — audio levels (`0..1`)
 - `uBassTime`, `uMidTime`, `uTrebleTime`, `uBeatTime` — audio-driven clocks that move only forward

@@ -1,5 +1,7 @@
 #pragma once
 #include <windows.h>
+#include <atomic>
+#include <stddef.h>
 
 // Captures system audio via WASAPI loopback (optionally excluding Tribes.exe's own audio
 // on Windows 10 21H2+ / Windows 11) and produces a 512x2 Shadertoy-compatible audio texture:
@@ -14,12 +16,11 @@ struct AudioSnapshot {
 	float treble;              // 0..1+ high frequency energy
 	float energy;              // 0..1+ overall level
 	float beat;                // 0..1 decaying beat pulse
-	float bassTime;            // monotonically advancing bass-integrated clock
-	float midTime;             // monotonically advancing mid-integrated clock
-	float trebleTime;          // monotonically advancing treble-integrated clock
-	float beatTime;            // monotonically advancing beat-integrated clock
-	bool active;               // true when audio capture is running
-	bool excludingSelf;        // true if process-exclusion loopback is active
+	float bassTime;            // audio-integrated bass clock
+	float midTime;             // audio-integrated mid clock
+	float trebleTime;          // audio-integrated treble clock
+	float beatTime;            // audio-integrated beat clock
+	int sampleRate;            // active capture sample rate (Hz)
 };
 
 class AudioCapture {
@@ -28,47 +29,54 @@ public:
 	~AudioCapture();
 
 	void start(bool excludeGameAudio);
+	// Safe to call from the game thread (e.g. Disable()); NEVER call from DllMain.
 	void stop();
 	void setExcludeGameAudio(bool exclude);
-	bool isExcludingGameAudio() const;
 
 	// Call once per render frame on the game thread.
-	void updateSnapshot(float dt, float gain, AudioSnapshot& out);
+	void updateSnapshot(double dt, float gain, float speed, AudioSnapshot& out);
 
-	const char* statusText() const;
+	// Thread-safe copy of the current WASAPI status string.
+	void statusText(char* out, size_t outSize) const;
 
 private:
 	static DWORD WINAPI threadProc(LPVOID param);
 	void runLoop();
 	void pushMonoSamples(const float* samples, int count);
 
-	CRITICAL_SECTION lock_;
+	mutable CRITICAL_SECTION lock_;
 	HANDLE thread_;
 	HANDLE stopEvent_;
-	volatile LONG restartRequested_;
-	volatile LONG excludeSelf_;
-	volatile LONG running_;
-	volatile LONG usingProcessExclude_;
+	std::atomic<bool> restartRequested_;
+	std::atomic<bool> excludeSelf_;
+	std::atomic<bool> running_;
 	char status_[128];
 
 	// Ring buffer written by audio thread, read by render thread.
-	static const int RING_SIZE = 2048;
+	static const int RING_SIZE = 4096;
 	float ring_[RING_SIZE];
 	int ringWrite_;
+	unsigned int ringSeq_;
 	DWORD lastPacketTick_;
 	int sampleRate_;
 
-	// Render-thread analysis state.
+	// Render-thread cached FFT & analysis state.
+	unsigned int lastRingSeq_;
+	bool lastStale_;
+	float rawMag_[512];
+	float waveCache_[512];
+	float cachedRms_;
+
 	float smoothFft_[512];
 	float peakGain_;
-	float avgBass_;
+	float avgRawBass_;
 	float beatValue_;
 	float bassSmooth_;
 	float midSmooth_;
 	float trebleSmooth_;
 	float energySmooth_;
-	float bassTime_;
-	float midTime_;
-	float trebleTime_;
-	float beatTime_;
+	double bassTime_;
+	double midTime_;
+	double trebleTime_;
+	double beatTime_;
 };
