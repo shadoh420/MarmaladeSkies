@@ -1,0 +1,3 @@
+vec4 atOrigin(sampler2D channel) {
+    return texelFetch(channel, ivec2(0), 0);
+}

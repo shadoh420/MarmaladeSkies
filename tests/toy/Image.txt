@@ -1,0 +1,4 @@
+void mainImage(out vec4 c, in vec2 p) {
+    c = vec4(atOrigin(iChannel0).g, atOrigin(iChannel1).r,
+             atOrigin(iChannel2).b, atOrigin(iChannel3).a);
+}

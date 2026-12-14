@@ -65,9 +65,42 @@ The plugin supports standard GLSL (`void main()`) and Shadertoy (`void mainImage
 
 Each shader starts at `iFrame == 0` when selected or reloaded, and after context recreation. During a crossfade the outgoing shader keeps advancing on its own frame count.
 
+### Multipass Shadertoy folders (development build)
+
+Each multipass sky lives in its own folder under `plugins\MarmaladeSkies\`. Use a unique folder name like `MySky`. Save each Shadertoy tab as plain text with its original name and a `.txt` extension. Include `Image.txt`, at least one of `Buffer A.txt` through `Buffer D.txt`, and `Common.txt` if the shader uses shared code.
+
+Add `channels.txt` alongside the tabs. For example, this map uses four buffers and an 864×488 render surface.
+
+```text
+size 864 488
+#     iChannel0 through iChannel3, left to right
+A     - D B A
+B     A B - K
+C     B - - -
+D     - C B -
+Image A B C D
+```
+
+Use the **input thumbnails on each tab** to fill in its four columns. Omit rows for absent buffers. Every referenced buffer needs its own row and source file.
+
+| Symbol | Input |
+|---|---|
+| `A`, `B`, `C`, `D` | That buffer's RGBA32F texture, linearly filtered with clamped edges |
+| `M` | MarmaladeSkies audio texture (512×2) |
+| `K` | Idle keyboard texture (256×3, no keys pressed) |
+| `-` | Unused input, sampled as zero |
+
+Passes run in A–D order, then Image. Earlier buffers supply this frame's result. A pass reading itself or a later buffer sees the previous frame, starting from zero. All passes share one frame number. During a crossfade each sky keeps its own history.
+
+Run `MarmaladeSkies::Reload();`, then `MarmaladeSkies::SetShader("MySky");`. Use `MarmaladeSkies::SetProjection(2);` for the original screen layout or `SetProjection(0);` for the sky dome. `MarmaladeSkies::Info();` reports the pass count, render size and frame number.
+
+This path requires GLSL 4.20 compatibility and RGBA32F framebuffer support. Each dimension can be 1–2048 pixels. Large shaders compile on load and reload, and rendering costs depend on the chosen size. Mouse input stays idle. External images, cubemaps, video, mipmaps and per-channel sampler options are unsupported. Existing single-file shaders keep their original inputs.
+
 ## Build
 
 Run `build.cmd` with Visual Studio C++ x86 tools installed.
+
+Run `build.cmd multipass` to build the development DLL under `Release\multipass\` and run the hidden OpenGL tests. To exercise an additional shader folder, run `build.cmd multipass "path\to\MySky"` from the project root. The optional test reads float outputs on frames 0, 1 and 7 and expects visible Image color by frame 7.
 
 Run `build.cmd check` from a checkout with the 14 bundled shaders to build into `Release\MarmaladeSkies.dll` and run the audio and hidden OpenGL compatibility checks. The optional `Release\audio_check.exe --device` exercises live WASAPI startup, simulated endpoint notification, and rapid restarts without changing Windows audio settings.
 

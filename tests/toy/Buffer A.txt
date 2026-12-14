@@ -1,0 +1,10 @@
+void mainImage(out vec4 c, in vec2 p) {
+    if (textureSize(iChannel2, 0) != ivec2(512, 2) || textureSize(iChannel3, 0) != ivec2(256, 3)
+        || texelFetch(iChannel3, ivec2(221, 0), 0).r != 0.0) {
+        c = vec4(-1.0);
+        return;
+    }
+    c = vec4(atOrigin(iChannel0).r + 1.0, atOrigin(iChannel1).r,
+             iChannelResolution[2].x + iChannelResolution[3].y,
+             7391.0 + float(iFrame));
+}

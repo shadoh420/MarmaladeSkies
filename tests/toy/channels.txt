@@ -1,0 +1,6 @@
+size 32 24
+A A D M K
+B A B - -
+C B - - -
+D C - - -
+Image A B C D

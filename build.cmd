@@ -9,6 +9,7 @@ call "%VS%\VC\Auxiliary\Build\vcvars32.bat" >nul || exit /b 1
 setlocal DisableDelayedExpansion
 cd /d "%~dp0" || exit /b 1
 if not exist Release mkdir Release || exit /b 1
+if /i "%~1"=="multipass" goto multipass
 set "OUT=MarmaladeSkies.dll"
 if /i "%~1"=="check" set "OUT=Release\MarmaladeSkies.dll"
 set "CXX=cl /nologo /O2 /MT /W4 /EHsc /FoRelease\"
@@ -19,4 +20,12 @@ if /i not "%~1"=="check" exit /b 0
 %CXX% tests\gl_smoke.cpp Release\audio.obj /link /OUT:Release\gl_smoke.exe opengl32.lib user32.lib gdi32.lib ole32.lib || exit /b 1
 Release\audio_check.exe || exit /b 1
 Release\gl_smoke.exe || exit /b 1
+exit /b 0
+
+:multipass
+if not exist Release\multipass mkdir Release\multipass || exit /b 1
+set "CXX=cl /nologo /O2 /MT /W4 /EHsc /FoRelease\multipass\"
+%CXX% /LD MarmaladeSkies.cpp audio.cpp /link /OUT:Release\multipass\MarmaladeSkies.dll opengl32.lib ole32.lib || exit /b 1
+%CXX% tests\gl_smoke.cpp Release\multipass\audio.obj /link /OUT:Release\multipass\gl_smoke.exe opengl32.lib user32.lib gdi32.lib ole32.lib || exit /b 1
+Release\multipass\gl_smoke.exe "%~2" || exit /b 1
 exit /b 0

@@ -171,7 +171,79 @@ static void checkCompositing(char* camera) {
 	requireNoGlError("fixture cleanup");
 }
 
-int main() {
+static void toyPixel(int pair, int slot, int x, int y, float* pixel) {
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gToyTargets[pair].slots[slot].fbo);
+	glReadPixels(x, y, 1, 1, GL_RGBA, GL_FLOAT, pixel);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	requireNoGlError("multipass pixel read");
+}
+
+static void checkToy(char* camera, const char* folder) {
+	ShaderEntry invalid = {};
+	require(!parseToyMap("size 32 32\nA - - - -\nImage D - - -", invalid), "accepted missing D");
+	const int first = (int)gShaders.size();
+	scanToyFolders("tests");
+	require((int)gShaders.size() == first + 1 && gShaders.back().name == "toy", "folder discovery");
+	gFadeSec = 0;
+	switchToShader(first);
+	glfn.glActiveTexture(GL_TEXTURE0 + 3);
+	glBindTexture(GL_TEXTURE_2D, gAudioTex);
+	renderMarmaladeSkies(camera);
+	GLint unit = 0, bound = 0;
+	glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	require(unit == GL_TEXTURE0 + 3 && (GLuint)bound == gAudioTex, "unit 3 leaked");
+	float p[4];
+	toyPixel(gActivePair, 4, 0, 0, p);
+	require(p[0] == 0 && p[1] == 1 && p[2] == 515 && p[3] == 7391, "frame zero wiring, resolution or alpha");
+	renderMarmaladeSkies(camera);
+	toyPixel(gActivePair, 4, 0, 0, p);
+	require(p[0] == 6 && p[1] == 3 && p[2] == 515 && p[3] == 7392, "frame one feedback");
+	require(loadToyFolder("tests\\toy", "second"), "second fixture");
+	gFadeSec = 1000;
+	switchToShader(first + 1);
+	renderMarmaladeSkies(camera);
+	toyPixel(gActivePair, 4, 0, 0, p);
+	require(p[0] == 0 && p[1] == 1 && p[3] == 7391, "incoming multipass history");
+	toyPixel(gPrevPair, 4, 0, 0, p);
+	require(p[0] == 10 && p[1] == 6 && p[3] == 7393, "outgoing multipass history");
+	gReloadPending = true;
+	require(ensureGLReady() && !gToyTargets[0].idle && !gToyTargets[1].idle, "multipass reload cleanup");
+	gFadeSec = 0;
+	scanToyFolders("tests");
+	switchToShader((int)gShaders.size() - 1);
+	renderMarmaladeSkies(camera);
+	toyPixel(gActivePair, 4, 0, 0, p);
+	require(p[0] == 0 && p[1] == 1 && p[3] == 7391, "stale feedback after reload");
+	printf("Multipass routing, feedback, crossfade and restart passed.\n");
+	if (!folder || !*folder) return;
+	require(loadToyFolder(folder, "external"), "could not compile external passes");
+	switchToShader((int)gShaders.size() - 1);
+	const auto& sh = gShaders.back();
+	for (int frame = 0; frame < 8; ++frame) {
+		renderMarmaladeSkies(camera);
+		require(gPairFrame[gActivePair] == frame + 1, "external frame");
+		if (frame > 1 && frame < 7) continue;
+		for (auto& pass : sh.passes) {
+			std::vector<float> pixels(sh.width * sh.height * 4);
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, gToyTargets[gActivePair].slots[pass.slot].fbo);
+			glReadPixels(0, 0, sh.width, sh.height, GL_RGBA, GL_FLOAT, pixels.data());
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			requireNoGlError("external pass");
+			float peak = 0;
+			for (size_t i = 0; i < pixels.size(); ++i) {
+				require(std::isfinite(pixels[i]), "nonfinite external output");
+				if (i % 4 != 3 && pixels[i] > peak) peak = pixels[i];
+			}
+			printf("frame %d %c peak RGB %g\n", frame, "ABCDI"[pass.slot], peak);
+			if (pass.slot == 1 && sh.width >= 19)
+				printf("B[13].w=%g B[14].w=%g B[17].x=%g\n", pixels[55], pixels[59], pixels[68]);
+			if (frame == 7 && pass.slot == 4) require(peak > 0, "black external Image");
+		}
+	}
+}
+
+int main(int argc, char** argv) {
 	float parsed = 0;
 	require(!parseFiniteFloat("NaN", parsed) && !parseFiniteFloat("inf", parsed) &&
 		!parseFiniteFloat("1e45", parsed) && !parseFiniteFloat("3xxx", parsed) &&
@@ -255,6 +327,8 @@ int main() {
 		gShaders[gCurrentShader].name == feedbackName, "context replacement lost shader selection");
 	checkFeedback(camera, 1);
 	checkCompositing(camera);
+	if (argc > 1 || GetFileAttributesA("tests\\toy\\channels.txt") != INVALID_FILE_ATTRIBUTES)
+		checkToy(camera, argc > 1 ? argv[1] : NULL);
 
 	printf("GL smoke passed on %s (%s), all 14 shaders.\n", gGlRendererStr.c_str(), gGlVersionStr.c_str());
 	wglMakeCurrent(NULL, NULL);
