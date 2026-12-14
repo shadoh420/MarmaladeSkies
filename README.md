@@ -2,7 +2,7 @@
 
 Audio-reactive GLSL sky plugin for Starsiege: Tribes 1.40 (AfterHope 1.41 `Tribes.exe`, OpenGL only).
 
-The plugin reads system audio from Windows through WASAPI loopback. Music from Spotify, a web browser, or any player drives the sky. On Windows 10 21H2 and Windows 11, the plugin excludes audio from `Tribes.exe` by default.
+The plugin reads system audio from Windows through WASAPI loopback. Music from Spotify, a web browser, or any player drives the sky. The plugin requests game audio exclusion by default. If process loopback is unavailable, it uses system loopback, which includes game sounds. Run `MarmaladeSkies::Info();` to check the active mode.
 
 [![MarmaladeSkies showcase](https://img.youtube.com/vi/qJawWEWzt8I/maxresdefault.jpg)](https://youtu.be/qJawWEWzt8I)
 
@@ -43,7 +43,7 @@ Six older shaders are in `plugins\MarmaladeSkies\legacy\`. The plugin loads them
 | `MarmaladeSkies::SetHaze(r, g, b);` / `ResetHaze();` | Set or reset the map fog color (`0..255`). |
 | `MarmaladeSkies::SetAlpha(0..1);` | Set sky opacity. |
 | `MarmaladeSkies::SetBlend(0\|1);` | `0` = normal, `1` = additive. |
-| `MarmaladeSkies::SetGain(f);` / `SetSpeed(f);` | Set audio gain or animation speed (default `1.0`). |
+| `MarmaladeSkies::SetGain(f);` / `SetSpeed(f);` | Set audio gain or nonnegative animation speed (default `1.0`). |
 | `MarmaladeSkies::SetProjection(0\|1\|2);` | For feedback and 2D Shadertoy shaders: `0` = 3D dome, `1` = 3D cube, `2` = screen. |
 | `MarmaladeSkies::ExcludeGameAudio(0\|1);` | Exclude `Tribes.exe` audio (`1` = on, default). |
 | `MarmaladeSkies::Info();` | Show OpenGL version, FBO format, audio status, and current shader. |
@@ -63,9 +63,13 @@ The plugin supports standard GLSL (`void main()`) and Shadertoy (`void mainImage
 - `uHazeColor` (`vec3`), `uHorizonBlend` (`float`), `uAlpha` (`float`)
 - `uPrevFrame` (`sampler2D`) — optional; enables `1024x1024` HDR feedback mode
 
+Each shader starts at `iFrame == 0` when selected or reloaded, and after context recreation. During a crossfade the outgoing shader keeps advancing on its own frame count.
+
 ## Build
 
 Run `build.cmd` with Visual Studio C++ x86 tools installed.
+
+Run `build.cmd check` from a checkout with the 14 bundled shaders to build into `Release\MarmaladeSkies.dll` and run the audio and hidden OpenGL compatibility checks. The optional `Release\audio_check.exe --device` exercises live WASAPI startup, simulated endpoint notification, and rapid restarts without changing Windows audio settings.
 
 ## License
 

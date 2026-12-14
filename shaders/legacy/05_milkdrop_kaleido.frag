@@ -49,7 +49,7 @@ void main() {
 
     // Neon geometric petals + oscilloscope filaments
     float petal = abs(kp.y - 0.04 * sin(kp.x * 26.0 - iTime * 3.0) - wave * 0.05);
-    float line1 = exp(-petal * 110.0) * smoothstep(0.46, 0.05, r) * (0.5 + spec * 1.4 + uBeat * 0.8);
+    float line1 = exp(-petal * 110.0) * (1.0 - smoothstep(0.05, 0.46, r)) * (0.5 + spec * 1.4 + uBeat * 0.8);
 
     float hexR = 0.22 + 0.06 * uBass + 0.05 * uBeat;
     float hexDist = abs(max(abs(kp.x) * 0.866 + kp.y * 0.5, kp.y) - hexR);

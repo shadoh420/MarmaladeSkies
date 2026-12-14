@@ -1,0 +1,266 @@
+// Build with x86 MSVC alongside audio.cpp. Run from the repo root.
+#define MARMALADE_TEST 1
+#include "../MarmaladeSkies.cpp"
+
+#include <cmath>
+
+static void require(bool ok, const char* message) {
+	if (!ok) {
+		fprintf(stderr, "GL smoke: %s\n", message);
+		exit(1);
+	}
+}
+
+static void requireNoGlError(const char* operation) {
+	GLenum error = glGetError();
+	if (error != GL_NO_ERROR) {
+		fprintf(stderr, "GL smoke: %s raised GL error 0x%04x\n", operation, (unsigned)error);
+		exit(1);
+	}
+}
+
+static void requireLoadedShaders() {
+	require(gFboReady && gProjectProg, "feedback and projection are unavailable");
+	require(gShaders.size() == 14, "expected all 14 bundled shaders to link");
+	size_t legacyCount = 0;
+	for (const ShaderEntry& shader : gShaders) {
+		require(shader.program != 0, "loaded shader has no program");
+		if (shader.name.compare(0, 7, "legacy/") == 0) ++legacyCount;
+	}
+	require(legacyCount == 6, "expected six bundled legacy shaders");
+	requireNoGlError("shader and framebuffer initialization");
+}
+
+static void checkFeedback(char* camera, int frames) {
+	const int pair = gActivePair;
+	require(gPairFrame[pair] == 0, "new feedback history did not start at frame zero");
+	for (int frame = 0; frame < frames; ++frame) {
+		const int previousPing = gPairPing[pair];
+		renderMarmaladeSkies(camera);
+		require(gPairPing[pair] != previousPing, "feedback ping-pong did not advance");
+		require(gPairFrame[pair] == frame + 1, "feedback frame counter did not advance once");
+		requireNoGlError("bundled feedback draw");
+	}
+
+	std::vector<float> pixels(4 * FBO_SIZE * FBO_SIZE);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[gPairPing[pair]]);
+	glReadPixels(0, 0, FBO_SIZE, FBO_SIZE, GL_RGBA, GL_FLOAT, pixels.data());
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	requireNoGlError("feedback readback");
+	bool drewColor = false;
+	for (size_t i = 0; i < pixels.size(); ++i) {
+		require(std::isfinite(pixels[i]), "feedback contains a nonfinite value");
+		require(pixels[i] >= 0.0f && pixels[i] <= 3.0f, "feedback outside expected HDR range");
+		if (i % 4 != 3 && pixels[i] > 0.0f) drewColor = true;
+	}
+	if (gFboHdr) require(drewColor, "bundled feedback shader did not write color");
+}
+
+static void addFixtureShader(const char* name, const char* fragment) {
+	ShaderEntry shader = {};
+	shader.name = name;
+	shader.program = linkProgram(VERTEX_SHADER_120_SRC, fragment, name);
+	require(shader.program != 0, "fixture shader did not link");
+	populateUniforms(shader);
+	gShaders.push_back(shader);
+}
+
+static void checkPixel(char* camera, const char* operation, float red, float green, float blue) {
+	glClearColor(0.125f, 0.25f, 0.375f, 0.75f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	renderMarmaladeSkies(camera);
+	unsigned char pixel[4] = {};
+	glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+	requireNoGlError(operation);
+	const float expected[3] = { red, green, blue };
+	for (int i = 0; i < 3; ++i) {
+		if (fabsf((float)pixel[i] - 255.0f * expected[i]) > 3.0f) {
+			fprintf(stderr, "GL smoke: %s channel %d expected %.1f, read %u\n",
+				operation, i, 255.0f * expected[i], (unsigned)pixel[i]);
+			exit(1);
+		}
+	}
+}
+
+static void checkCompositing(char* camera) {
+	// Use an FBO so a hidden window's default framebuffer pixel ownership is irrelevant.
+	GLuint target = 0, color = 0;
+	glGenTextures(1, &color);
+	glBindTexture(GL_TEXTURE_2D, color);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 17, 17, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glfn.glGenFramebuffers(1, &target);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, target);
+	glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+	require(glfn.glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+		"fixture framebuffer incomplete");
+	glViewport(0, 0, 17, 17);
+	glDisable(GL_DITHER);
+	glTexCoord2f(0.375f, 0.625f);
+	for (int i = 0; i < (int)gShaders.size(); ++i) {
+		switchToShader(i);
+		renderMarmaladeSkies(camera);
+		requireNoGlError(gShaders[i].name.c_str());
+	}
+	GLfloat uv[4] = {};
+	glGetFloatv(GL_CURRENT_TEXTURE_COORDS, uv);
+	require(uv[0] == 0.375f && uv[1] == 0.625f, "changed fixed-function texture coordinates");
+
+	const int first = (int)gShaders.size();
+	addFixtureShader("test_ray",
+		"#version 120\n"
+		"varying vec3 vRay; uniform float uAlpha;\n"
+		"void main() { gl_FragColor = vec4(0.25 + 0.25 * vRay.x, 0.50, 0.125, uAlpha); }\n");
+	addFixtureShader("test_constant",
+		"#version 120\n"
+		"uniform float uAlpha; uniform int iFrame;\n"
+		"void main() { gl_FragColor = vec4(0.75, iFrame == 0 ? 0.25 : 0.50, 0.50, uAlpha); }\n");
+	switchToShader(first);
+
+	gAlpha = 0.0f;
+	checkPixel(camera, "zero alpha", 0.125f, 0.25f, 0.375f);
+	gAlpha = 1.0f;
+	checkPixel(camera, "opaque forward camera", 0.25f, 0.50f, 0.125f);
+	const float quarterTurn[9] = { 0, -1, 0, 1, 0, 0, 0, 0, 1 };
+	memcpy(camera + 0x74, quarterTurn, sizeof(quarterTurn));
+	checkPixel(camera, "opaque rotated camera", 0.50f, 0.50f, 0.125f);
+	gAlpha = 0.5f;
+	checkPixel(camera, "half alpha normal", 0.3125f, 0.375f, 0.25f);
+	gBlendMode = 1;
+	checkPixel(camera, "half alpha additive", 0.375f, 0.50f, 0.4375f);
+
+	// Hold the fade near its midpoint despite the real render clock.
+	gFadeSec = 1000.0f;
+	switchToShader(first + 1);
+	gFadeT = 0.5f;
+	gBlendMode = 0;
+	checkPixel(camera, "midpoint normal crossfade on incoming frame zero", 0.375f, 0.3125f, 0.34375f);
+	gBlendMode = 1;
+	checkPixel(camera, "midpoint additive crossfade on incoming frame one", 0.4375f, 0.50f, 0.53125f);
+	require(gPairFrame[gPrevPair] == 7 && gPairFrame[gActivePair] == 2,
+		"outgoing and incoming shader ages must advance independently");
+
+	ShaderEntry toy = {};
+	toy.name = "test_projected";
+	toy.project2D = toy.isShadertoy = true;
+	std::string src = std::string(SHADERTOY_HEADER_SRC) +
+		"void mainImage(out vec4 c, in vec2 p){ c = vec4(p / iResolution.xy, 0.75, 1.0); }\n" +
+		SHADERTOY_FOOTER_SRC;
+	toy.program = linkProgram(VERTEX_SHADER_330_SRC, src.c_str(), toy.name.c_str());
+	require(toy.program != 0, "projected Shadertoy failed to link");
+	populateUniforms(toy);
+	gShaders.push_back(toy);
+	gBlendMode = 0;
+	gAlpha = 1.0f;
+	gFadeSec = 0.0f;
+	switchToShader(first + 2);
+	checkPixel(camera, "projected Shadertoy", 0.50f, 0.50f, 0.75f);
+	gFadeSec = 2.0f;
+	for (int index : { 1, 5, first + 2, first, 1 }) {
+		switchToShader(index);
+		renderMarmaladeSkies(camera);
+		require(gActivePair != gPrevPair && gPairFrame[gActivePair] == 1,
+			"rapid switch lost fresh history");
+		requireNoGlError("rapid feedback/2D/3D transition");
+	}
+
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glfn.glDeleteFramebuffers(1, &target);
+	glDeleteTextures(1, &color);
+	requireNoGlError("fixture cleanup");
+}
+
+int main() {
+	float parsed = 0;
+	require(!parseFiniteFloat("NaN", parsed) && !parseFiniteFloat("inf", parsed) &&
+		!parseFiniteFloat("1e45", parsed) && !parseFiniteFloat("3xxx", parsed) &&
+		parseFiniteFloat(" 0.75 ", parsed) && parsed == 0.75f, "console numeric guard");
+	for (int i = -1; i <= 3; ++i) require(!validGLProc((PROC)i), "WGL invalid sentinel");
+	void** slot = (void**)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+	require(slot != NULL, "test slot allocation");
+	*slot = (void*)1;
+	DWORD old;
+	require(VirtualProtect(slot, 4096, PAGE_READONLY, &old), "test slot protection");
+	void* predecessor = NULL;
+	require(installHook(slot, (void*)2, predecessor) == HookInstalled &&
+		predecessor == (void*)1 && *slot == (void*)2, "chain predecessor");
+	require(installHook(slot, (void*)2, predecessor) == HookFailed &&
+		predecessor == (void*)1, "duplicate installation");
+	MEMORY_BASIC_INFORMATION info;
+	require(VirtualQuery(slot, &info, sizeof(info)) && info.Protect == PAGE_READONLY, "slot protection restore");
+	VirtualFree(slot, 0, MEM_RELEASE);
+	require(installHook(NULL, (void*)2, predecessor) == HookFailed, "failed protection change");
+	const HINSTANCE instance = GetModuleHandleA(NULL);
+	WNDCLASSA windowClass = {};
+	windowClass.style = CS_OWNDC;
+	windowClass.lpfnWndProc = DefWindowProcA;
+	windowClass.hInstance = instance;
+	windowClass.lpszClassName = "MarmaladeSkiesGlSmoke";
+	require(RegisterClassA(&windowClass) != 0, "could not register hidden window class");
+	HWND window = CreateWindowExA(0, windowClass.lpszClassName, "", WS_POPUP,
+		0, 0, 32, 32, NULL, NULL, instance, NULL);
+	require(window != NULL, "could not create hidden window");
+	HDC dc = GetDC(window);
+	require(dc != NULL, "could not get window device context");
+	PIXELFORMATDESCRIPTOR format = {};
+	format.nSize = (WORD)sizeof(format);
+	format.nVersion = 1;
+	format.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+	format.iPixelType = PFD_TYPE_RGBA;
+	format.cColorBits = 24;
+	const int formatIndex = ChoosePixelFormat(dc, &format);
+	require(formatIndex != 0 && SetPixelFormat(dc, formatIndex, &format), "could not set pixel format");
+	HGLRC initial = wglCreateContext(dc);
+	HGLRC replacement = wglCreateContext(dc);
+	require(initial && replacement && initial != replacement, "could not create two compatibility contexts");
+
+	alignas(float) char camera[0x1ac] = {};
+	const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+	const float windows[4] = { 1, 1, 0, 0 };
+	const float nearPlane = 1.0f;
+	memcpy(camera + 0x74, identity, sizeof(identity));
+	memcpy(camera + 0x158, windows, sizeof(windows));
+	memcpy(camera + 0x1a8, &nearPlane, sizeof(nearPlane));
+
+	gEnabled = false;
+	gFadeSec = 0.0f;
+	gProjection = 2;
+	require(wglMakeCurrent(dc, initial), "could not activate initial context");
+	gLastCtx = initial;
+	gReloadPending = true;
+	require(!ensureGLReady() && gShaders.empty(), "reload after failed initialization");
+	gLastCtx = NULL;
+	require(ensureGLReady(), "renderer initialization failed");
+	requireLoadedShaders();
+	const char* feedbackName = "02_milkdrop_fluid_warp";
+	int feedback = -1;
+	for (int i = 0; i < (int)gShaders.size(); ++i)
+		if (gShaders[i].name == feedbackName) feedback = i;
+	require(feedback >= 0 && gShaders[feedback].usesFeedback, "could not find bundled feedback fixture");
+	switchToShader(feedback);
+	checkFeedback(camera, 2);
+	switchToShader(5);
+	checkFeedback(camera, 3);
+	switchToShader(feedback);
+	gReloadPending = true;
+	require(ensureGLReady() && !gReloadPending && !gPairFrame[0] && !gPairFrame[1], "reload restart");
+	checkFeedback(camera, 1);
+
+	require(wglMakeCurrent(dc, replacement), "could not activate replacement context");
+	require(wglDeleteContext(initial), "could not destroy initial context");
+	require(ensureGLReady(), "renderer failed to initialize replacement context");
+	requireLoadedShaders();
+	require(gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size() &&
+		gShaders[gCurrentShader].name == feedbackName, "context replacement lost shader selection");
+	checkFeedback(camera, 1);
+	checkCompositing(camera);
+
+	printf("GL smoke passed on %s (%s), all 14 shaders.\n", gGlRendererStr.c_str(), gGlVersionStr.c_str());
+	wglMakeCurrent(NULL, NULL);
+	wglDeleteContext(replacement);
+	ReleaseDC(window, dc);
+	DestroyWindow(window);
+	UnregisterClassA(windowClass.lpszClassName, instance);
+	return 0;
+}

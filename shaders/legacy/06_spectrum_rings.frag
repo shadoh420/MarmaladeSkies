@@ -27,9 +27,9 @@ void main() {
     float ringInner = 0.55 - spec * 0.32;
     float ringOuter = 0.55 + spec * 0.38;
     float inBar = smoothstep(ringInner - 0.012, ringInner + 0.012, zenithAngle) *
-                  smoothstep(ringOuter + 0.012, ringOuter - 0.012, zenithAngle);
+                  (1.0 - smoothstep(ringOuter - 0.012, ringOuter + 0.012, zenithAngle));
     float segGap = smoothstep(0.08, 0.22, fract(mirAz * 48.0)) *
-                   smoothstep(0.92, 0.78, fract(mirAz * 48.0));
+                   (1.0 - smoothstep(0.78, 0.92, fract(mirAz * 48.0)));
 
     vec3 barCol = mix(vec3(0.05, 0.75, 1.0), vec3(1.0, 0.2, 0.65), clamp(bin * 1.2 + uBeat * 0.4, 0.0, 1.0));
     col += barCol * inBar * segGap * (0.45 + spec * 0.9 + uBeat * 0.4);

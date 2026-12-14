@@ -1,10 +1,10 @@
 // MarmaladeSkies: audio-reactive 3D GLSL sky visualizer for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.5):
+// Features (v0.5.1):
 //  - Hooks Sky::render via its vtable slot (0x0065f7a0 -> 0x004d8570), chaining with prior
 //    Sky::render hooks and preserving compatibility with stock skies, StarFix140, and xSky.
 //  - Captures Windows audio via WASAPI loopback (excluding Tribes.exe's own SFX on
-//    Windows 10 21H2+ / Windows 11, with automatic fallback to 48 kHz autoconverted
+//    supported Windows builds, with automatic fallback to 48 kHz autoconverted
 //    system loopback and automatic default-device switch recovery).
 //  - Runs a precomputed-table 1024-point FFT + framerate-independent AGC + pre-AGC beat
 //    detector (only re-running FFT when new audio arrives) and uploads a 512x2
@@ -39,6 +39,8 @@
 #include <windows.h>
 #include <gl/GL.h>
 #include <ctype.h>
+#include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +54,7 @@
 
 #pragma comment(lib, "opengl32.lib")
 
-static const char* VERSION = "0.5";
+static const char* VERSION = "0.5.1";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
@@ -88,8 +90,13 @@ static bool isSupportedTribesExe() {
 }
 
 static void print(const char* fmt, const char* a = "", const char* b = "") {
+#ifdef MARMALADE_TEST
+	fprintf(stderr, fmt, a, b);
+	fputc('\n', stderr);
+#else
 	if (*CONSOLE)
 		consolePrintf(*CONSOLE, 1, fmt, a, b);
+#endif
 }
 
 // ---------------------------------------------------------------------------------------
@@ -190,9 +197,20 @@ struct GLFuncs {
 
 static GLFuncs glfn;
 
+static PROC validGLProc(PROC proc) {
+	const ULONG_PTR value = (ULONG_PTR)proc;
+	return value <= 3 || value == (ULONG_PTR)-1 ? NULL : proc;
+}
+
+static PROC getGLProc(const char* name, const char* alternate = NULL) {
+	PROC proc = validGLProc(wglGetProcAddress(name));
+	if (!proc && alternate) proc = validGLProc(wglGetProcAddress(alternate));
+	return proc;
+}
+
 static bool loadGLFuncs() {
 	memset(&glfn, 0, sizeof(glfn));
-#define LOAD_GL(name, type) glfn.name = (type)wglGetProcAddress(#name)
+#define LOAD_GL(name, type) glfn.name = (type)getGLProc(#name)
 	LOAD_GL(glCreateShader, PFNGLCREATESHADERPROC);
 	LOAD_GL(glShaderSource, PFNGLSHADERSOURCEPROC);
 	LOAD_GL(glCompileShader, PFNGLCOMPILESHADERPROC);
@@ -216,19 +234,14 @@ static bool loadGLFuncs() {
 	LOAD_GL(glUniform3fv, PFNGLUNIFORM3FVPROC);
 	LOAD_GL(glActiveTexture, PFNGLACTIVETEXTUREPROC);
 
-	glfn.glBlendColor = (PFNGLBLENDCOLORPROC)wglGetProcAddress("glBlendColor");
-	if (!glfn.glBlendColor) glfn.glBlendColor = (PFNGLBLENDCOLORPROC)wglGetProcAddress("glBlendColorEXT");
-
-	glfn.glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)wglGetProcAddress("glGenFramebuffers");
-	if (!glfn.glGenFramebuffers) glfn.glGenFramebuffers = (PFNGLGENFRAMEBUFFERSPROC)wglGetProcAddress("glGenFramebuffersEXT");
-	glfn.glBindFramebuffer = (PFNGLBINDFRAMEBUFFERPROC)wglGetProcAddress("glBindFramebuffer");
-	if (!glfn.glBindFramebuffer) glfn.glBindFramebuffer = (PFNGLBINDFRAMEBUFFERPROC)wglGetProcAddress("glBindFramebufferEXT");
-	glfn.glFramebufferTexture2D = (PFNGLFRAMEBUFFERTEXTURE2DPROC)wglGetProcAddress("glFramebufferTexture2D");
-	if (!glfn.glFramebufferTexture2D) glfn.glFramebufferTexture2D = (PFNGLFRAMEBUFFERTEXTURE2DPROC)wglGetProcAddress("glFramebufferTexture2DEXT");
-	glfn.glCheckFramebufferStatus = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)wglGetProcAddress("glCheckFramebufferStatus");
-	if (!glfn.glCheckFramebufferStatus) glfn.glCheckFramebufferStatus = (PFNGLCHECKFRAMEBUFFERSTATUSPROC)wglGetProcAddress("glCheckFramebufferStatusEXT");
-	glfn.glDeleteFramebuffers = (PFNGLDELETEFRAMEBUFFERSPROC)wglGetProcAddress("glDeleteFramebuffers");
-	if (!glfn.glDeleteFramebuffers) glfn.glDeleteFramebuffers = (PFNGLDELETEFRAMEBUFFERSPROC)wglGetProcAddress("glDeleteFramebuffersEXT");
+#define LOAD_GL_EXT(name, type) glfn.name = (type)getGLProc(#name, #name "EXT")
+	LOAD_GL_EXT(glBlendColor, PFNGLBLENDCOLORPROC);
+	LOAD_GL_EXT(glGenFramebuffers, PFNGLGENFRAMEBUFFERSPROC);
+	LOAD_GL_EXT(glBindFramebuffer, PFNGLBINDFRAMEBUFFERPROC);
+	LOAD_GL_EXT(glFramebufferTexture2D, PFNGLFRAMEBUFFERTEXTURE2DPROC);
+	LOAD_GL_EXT(glCheckFramebufferStatus, PFNGLCHECKFRAMEBUFFERSTATUSPROC);
+	LOAD_GL_EXT(glDeleteFramebuffers, PFNGLDELETEFRAMEBUFFERSPROC);
+#undef LOAD_GL_EXT
 #undef LOAD_GL
 
 	glfn.hasShaders = glfn.glCreateShader && glfn.glShaderSource && glfn.glCompileShader &&
@@ -257,7 +270,7 @@ static const char* VERTEX_SHADER_120_SRC =
 "varying vec2 vNdc;\n"
 "varying vec3 vRay;\n"
 "void main() {\n"
-"    vUv = gl_MultiTexCoord0.xy;\n"
+"    vUv = gl_Vertex.xy * 0.5 + 0.5;\n"
 "    vNdc = gl_Vertex.xy;\n"
 "    vRay = uCamForward + vNdc.x * uCamRight + vNdc.y * uCamUp;\n"
 "    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);\n"
@@ -272,7 +285,7 @@ static const char* VERTEX_SHADER_330_SRC =
 "out vec2 vNdc;\n"
 "out vec3 vRay;\n"
 "void main() {\n"
-"    vUv = gl_MultiTexCoord0.xy;\n"
+"    vUv = gl_Vertex.xy * 0.5 + 0.5;\n"
 "    vNdc = gl_Vertex.xy;\n"
 "    vRay = uCamForward + vNdc.x * uCamRight + vNdc.y * uCamUp;\n"
 "    gl_Position = vec4(gl_Vertex.xy, 0.0, 1.0);\n"
@@ -419,9 +432,7 @@ static float gHorizonBlend = 0.35f;
 
 // Map haze/fog state
 static float gMapHaze[3] = { 0.05f, 0.06f, 0.10f };
-static bool gHaveMapHaze = false;
 static bool gCustomHazeOn = false;
-static bool gResetHazePending = false;
 static float gCustomHaze[3] = { 0.04f, 0.03f, 0.08f };
 
 static HGLRC gLastCtx = NULL;
@@ -448,6 +459,7 @@ static GLuint gFbo[FBO_SLOTS] = { 0, 0, 0, 0 };
 static GLuint gFboTex[FBO_SLOTS] = { 0, 0, 0, 0 };
 static int gPairPing[2] = { 0, 2 };
 static int gPairPong[2] = { 1, 3 };
+static int gPairFrame[2] = { 0, 0 }; // same lifetime as each live shader, including direct passes
 static int gActivePair = 0;
 static int gPrevPair = 1;
 static unsigned int gPendingFboClearMask = 0;
@@ -457,7 +469,7 @@ static bool gFboHdr = false;
 static LARGE_INTEGER gFreq, gLastTime;
 static bool gTimerInit = false;
 static double gElapsed = 0.0;
-static int gFrameCounter = 0;
+static unsigned int gFrameCounter = 0; // entropy for Random(), independent of shader iFrame
 static float gAutoCycleSec = 0.0f;
 static float gAutoCycleAccum = 0.0f;
 static bool gReloadPending = false;
@@ -535,6 +547,10 @@ static bool containsCaseInsensitive(const char* haystack, const char* needle) {
 }
 
 static void resolveShaderDirs(std::string& mainDir, std::string& legacyDir) {
+#ifdef MARMALADE_TEST
+	mainDir = "shaders";
+	legacyDir = "shaders\\legacy";
+#else
 	char modPath[MAX_PATH];
 	DWORD len = gDllModule ? GetModuleFileNameA(gDllModule, modPath, MAX_PATH) : 0;
 	if (len > 0 && len < MAX_PATH) {
@@ -549,6 +565,7 @@ static void resolveShaderDirs(std::string& mainDir, std::string& legacyDir) {
 	}
 	mainDir = "plugins\\MarmaladeSkies";
 	legacyDir = "plugins\\MarmaladeSkies\\legacy";
+#endif
 }
 
 // ---------------------------------------------------------------------------------------
@@ -897,6 +914,7 @@ static void initFeedbackFbos() {
 	gFboHdr = false;
 	gPairPing[0] = 0; gPairPong[0] = 1;
 	gPairPing[1] = 2; gPairPong[1] = 3;
+	gPairFrame[0] = gPairFrame[1] = 0;
 	gActivePair = 0;
 	gPrevPair = 1;
 	gPendingFboClearMask = 0;
@@ -914,6 +932,7 @@ static void initFeedbackFbos() {
 
 static void queuePairClear(int pair) {
 	if (pair < 0 || pair > 1) return;
+	gPairFrame[pair] = 0;
 	gPendingFboClearMask |= (1u << gPairPing[pair]) | (1u << gPairPong[pair]);
 }
 
@@ -1033,11 +1052,14 @@ static bool ensureGLReady() {
 		}
 
 		initFeedbackFbos();
-		loadAllShaders(!gEverLoaded);
+		loadAllShaders(!gEverLoaded || gReloadPending);
+		gReloadPending = false;
 		if (gEnabled) gAudio.start(gExcludeGameAudio);
 		gGlReady = true;
 	}
 
+	// A failed function load also records gLastCtx. Never compile on that context.
+	if (!gGlReady || !glfn.hasShaders) return false;
 	if (gReloadPending) {
 		gReloadPending = false;
 		loadAllShaders(true);
@@ -1045,15 +1067,15 @@ static bool ensureGLReady() {
 		queuePairClear(1);
 	}
 
-	return gGlReady && !gShaders.empty();
+	return !gShaders.empty();
 }
 
 static void drawFullscreenQuad() {
 	glBegin(GL_QUADS);
-	glTexCoord2f(0.0f, 0.0f); glVertex2f(-1.0f, -1.0f);
-	glTexCoord2f(1.0f, 0.0f); glVertex2f( 1.0f, -1.0f);
-	glTexCoord2f(1.0f, 1.0f); glVertex2f( 1.0f,  1.0f);
-	glTexCoord2f(0.0f, 1.0f); glVertex2f(-1.0f,  1.0f);
+	glVertex2f(-1.0f, -1.0f);
+	glVertex2f( 1.0f, -1.0f);
+	glVertex2f( 1.0f,  1.0f);
+	glVertex2f(-1.0f,  1.0f);
 	glEnd();
 }
 
@@ -1085,12 +1107,12 @@ static void setBlendState(float alphaVal, bool forceAlphaBlend) {
 	}
 }
 
-static void bindShaderUniforms(const ShaderEntry& sh, float dt, float resW, float resH,
+static void bindShaderUniforms(const ShaderEntry& sh, int frame, float dt, float resW, float resH,
 	float alphaVal, const float camFwd[3], const float camRight[3], const float camUp[3],
 	const float haze[3]) {
-	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, (float)gElapsed);
+	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, gElapsed > FLT_MAX ? FLT_MAX : (float)gElapsed);
 	if (sh.locTimeDelta >= 0) glfn.glUniform1f(sh.locTimeDelta, dt);
-	if (sh.locFrame >= 0) glfn.glUniform1i(sh.locFrame, gFrameCounter);
+	if (sh.locFrame >= 0) glfn.glUniform1i(sh.locFrame, frame);
 	if (sh.locRes >= 0) {
 		if (sh.resIsVec3)
 			glfn.glUniform3f(sh.locRes, resW, resH, 1.0f);
@@ -1157,6 +1179,7 @@ static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const
 	float alphaVal, bool forceBlend, const float camFwd[3], const float camRight[3],
 	const float camUp[3], const float haze[3]) {
 	if (!sh.program) return;
+	int& frame = gPairFrame[fboPair];
 
 	if (sh.usesFeedback && gFboReady && gProjectProg) {
 		// Pass 1: update HDR ping-pong FBO on this shader's dedicated pair
@@ -1172,7 +1195,7 @@ static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const
 		glBindTexture(GL_TEXTURE_2D, gFboTex[ping]);
 
 		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
+		bindShaderUniforms(sh, frame, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
 		glfn.glUniform1i(sh.locPrevFrame, 1);
 		drawFullscreenQuad();
 
@@ -1194,7 +1217,7 @@ static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
 		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
+		bindShaderUniforms(sh, frame, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
 		drawFullscreenQuad();
 
 		// Pass 2: wrap onto 3D sky dome (Shadertoy output is already LDR, skip ACES)
@@ -1206,16 +1229,16 @@ static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
 		setBlendState(alphaVal, forceBlend);
 		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, dt, (float)vp[2], (float)vp[3], alphaVal, camFwd, camRight, camUp, haze);
+		bindShaderUniforms(sh, frame, dt, (float)vp[2], (float)vp[3], alphaVal, camFwd, camRight, camUp, haze);
 		drawFullscreenQuad();
 	}
+	if (frame < INT_MAX) ++frame;
 }
 
 static void renderMarmaladeSkies(char* camera) {
-	if (!ensureGLReady()) return;
-
 	// Perspective camera only (type == 0 at +0x04; 1 is ortho commander map)
 	if (!camera || *(int*)(camera + 0x04) != 0) return;
+	if (!ensureGLReady()) return;
 
 	const float* activeHaze = gCustomHazeOn ? gCustomHaze : gMapHaze;
 
@@ -1408,39 +1431,24 @@ static void renderMarmaladeSkies(char* camera) {
 // ---------------------------------------------------------------------------------------
 // Sky::render vtable hook.
 
-static SkyRenderFn gOrigSkyRender = NULL;
+static void* gOrigSkyRender = NULL;
 
 static void __fastcall hookSkyRender(void* self, void* /*edx*/, void* rc) {
-	gOrigSkyRender(self, rc);
+	((SkyRenderFn)gOrigSkyRender)(self, rc);
 
-	if (!rc) return;
+	if (!gEnabled || !rc) return;
+	char* camera = *((char**)rc + 1);
+	if (!camera || *(int*)(camera + 0x04) != 0) return;
 
 	// Verify this is the OpenGL GFXSurface (same check as StarFix140).
 	char* surface = *(char**)rc;
 	void* setter = surface ? (*(void***)surface)[0x144 / 4] : NULL;
 	if (setter != SET_DEPTH_MODE) return;
 
-	// Explicitly restore the saved map haze if ResetHaze() or Disable() requested it.
-	if (gResetHazePending) {
-		gResetHazePending = false;
-		if (gHaveMapHaze) {
-			setSurfaceHazeColor(surface, gMapHaze);
-		}
-	}
-
-	if (!gEnabled) return;
-
-	// Capture live map haze BEFORE applying any custom haze override so gMapHaze stays true.
-	if (!gCustomHazeOn) {
-		gMapHaze[0] = *(const float*)(surface + 0x30);
-		gMapHaze[1] = *(const float*)(surface + 0x34);
-		gMapHaze[2] = *(const float*)(surface + 0x38);
-		gHaveMapHaze = true;
-	} else {
-		setSurfaceHazeColor(surface, gCustomHaze);
-	}
-
-	char* camera = *((char**)rc + 1);
+	// AfterHope Sky::render supplies fresh surface RGB on every call, including
+	// untextured skies. Reset/Disable simply let that value (or xSky's) stand.
+	memcpy(gMapHaze, surface + 0x30, sizeof(gMapHaze));
+	if (gCustomHazeOn) setSurfaceHazeColor(surface, gCustomHaze);
 	renderMarmaladeSkies(camera);
 }
 
@@ -1464,10 +1472,8 @@ static void setEnabledState(bool enable) {
 	gEnabled = enable;
 	setVariable("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
 	if (gEnabled) {
-		gResetHazePending = false;
 		if (gGlReady) gAudio.start(gExcludeGameAudio);
 	} else {
-		if (gCustomHazeOn) gResetHazePending = true;
 		gAudio.stop();
 	}
 }
@@ -1515,12 +1521,24 @@ static const char* __cdecl cmdRandom(void*, int, int, const char**) {
 	return gShaders[gCurrentShader].name.c_str();
 }
 
+static bool parseFiniteFloat(const char* text, float& result) {
+	if (!text) return false;
+	char* end = NULL;
+	double value = strtod(text, &end);
+	if (end == text || !_finite(value) || fabs(value) > FLT_MAX) return false;
+	while (isspace((unsigned char)*end)) ++end;
+	if (*end) return false;
+	result = (float)value;
+	return true;
+}
+
 static const char* __cdecl cmdAutoCycle(void*, int, int argc, const char** argv) {
 	if (argc != 2) {
 		print("MarmaladeSkies::AutoCycle(seconds)  (0 = off)");
 		return "False";
 	}
-	float sec = (float)atof(argv[1]);
+	float sec;
+	if (!parseFiniteFloat(argv[1], sec)) return "False";
 	if (sec < 0.0f) sec = 0.0f;
 	gAutoCycleSec = sec;
 	gAutoCycleAccum = 0.0f;
@@ -1538,7 +1556,8 @@ static const char* __cdecl cmdSetFade(void*, int, int argc, const char** argv) {
 		print("MarmaladeSkies::SetFade(seconds)  (default 2.0, 0 = instant)");
 		return "False";
 	}
-	float s = (float)atof(argv[1]);
+	float s;
+	if (!parseFiniteFloat(argv[1], s)) return "False";
 	if (s < 0.0f) s = 0.0f;
 	if (s > 10.0f) s = 10.0f;
 	gFadeSec = s;
@@ -1604,7 +1623,8 @@ static const char* __cdecl cmdSetAlpha(void*, int, int argc, const char** argv) 
 		print("MarmaladeSkies::SetAlpha(0.0..1.0)");
 		return "False";
 	}
-	float a = (float)atof(argv[1]);
+	float a;
+	if (!parseFiniteFloat(argv[1], a)) return "False";
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
 	gAlpha = a;
@@ -1626,7 +1646,8 @@ static const char* __cdecl cmdSetHorizonBlend(void*, int, int argc, const char**
 		print("MarmaladeSkies::SetHorizonBlend(0.0..1.0)  (default 0.35)");
 		return "False";
 	}
-	float v = (float)atof(argv[1]);
+	float v;
+	if (!parseFiniteFloat(argv[1], v)) return "False";
 	if (v < 0.0f) v = 0.0f;
 	if (v > 1.0f) v = 1.0f;
 	gHorizonBlend = v;
@@ -1646,7 +1667,6 @@ static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
 	gCustomHaze[1] = (float)clamp255(atoi(argv[2])) / 255.0f;
 	gCustomHaze[2] = (float)clamp255(atoi(argv[3])) / 255.0f;
 	gCustomHazeOn = true;
-	gResetHazePending = false;
 	snprintf(gResultBuf, sizeof(gResultBuf), "%d %d %d",
 		clamp255(atoi(argv[1])), clamp255(atoi(argv[2])), clamp255(atoi(argv[3])));
 	print("MarmaladeSkies: custom fog/haze = %s", gResultBuf);
@@ -1655,8 +1675,7 @@ static const char* __cdecl cmdSetHaze(void*, int, int argc, const char** argv) {
 
 static const char* __cdecl cmdResetHaze(void*, int, int, const char**) {
 	gCustomHazeOn = false;
-	gResetHazePending = true;
-	print("MarmaladeSkies: map fog/haze restored");
+	print("MarmaladeSkies: using map fog/haze on the next sky render");
 	return "True";
 }
 
@@ -1665,7 +1684,8 @@ static const char* __cdecl cmdSetGain(void*, int, int argc, const char** argv) {
 		print("MarmaladeSkies::SetGain(float)");
 		return "False";
 	}
-	float g = (float)atof(argv[1]);
+	float g;
+	if (!parseFiniteFloat(argv[1], g)) return "False";
 	if (g < 0.05f) g = 0.05f;
 	if (g > 10.0f) g = 10.0f;
 	gGain = g;
@@ -1677,7 +1697,9 @@ static const char* __cdecl cmdSetSpeed(void*, int, int argc, const char** argv) 
 		print("MarmaladeSkies::SetSpeed(float)");
 		return "False";
 	}
-	gSpeed = (float)atof(argv[1]);
+	float speed;
+	if (!parseFiniteFloat(argv[1], speed) || speed < 0.0f) return "False";
+	gSpeed = speed;
 	return "True";
 }
 
@@ -1760,9 +1782,37 @@ static void addCommands() {
 
 static void* gOldEndFrame = NULL;
 static bool gStarted = false;
+enum HookResult { HookFailed, HookInstalled, HookProtectionError };
+static volatile LONG gBootstrap = HookFailed;
 
 static void __stdcall onFrame();
 static void frameHook();
+
+// Neither a plain write nor an unconditional exchange is safe here. The game
+// can call the hook as soon as the slot changes, so publish its predecessor first.
+static HookResult installHook(void** slot, void* hook, void*& predecessor) {
+	DWORD previous;
+	if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &previous)) return HookFailed;
+	bool installed = false;
+	__try {
+		for (int attempt = 0; attempt < 8; ++attempt) {
+			void* current = *(void* volatile*)slot;
+			if (!current || current == hook) break;
+			predecessor = current;
+			if (InterlockedCompareExchangePointer(slot, hook, current) == current) {
+				installed = true;
+				break;
+			}
+		}
+	} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ?
+		EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+		// Another installer can restore page protection during the exchange.
+	}
+	DWORD ignored;
+	BOOL restored = VirtualProtect(slot, sizeof(*slot), previous, &ignored);
+	if (!installed) return HookFailed;
+	return restored ? HookInstalled : HookProtectionError;
+}
 
 static void setup() {
 	if (!isSupportedTribesExe()) {
@@ -1770,14 +1820,14 @@ static void setup() {
 		print("MarmaladeSkies: unsupported Tribes.exe.");
 		return;
 	}
-	if (*SKY_RENDER_SLOT == (void*)hookSkyRender) return;
-
-	// Chain with whatever is currently in SKY_RENDER_SLOT (e.g. xSky or another hook).
-	gOrigSkyRender = (SkyRenderFn)(*SKY_RENDER_SLOT);
-	DWORD protect = 0;
-	VirtualProtect(SKY_RENDER_SLOT, 4, PAGE_READWRITE, &protect);
-	*SKY_RENDER_SLOT = (void*)hookSkyRender;
-	VirtualProtect(SKY_RENDER_SLOT, 4, protect, &protect);
+	HookResult result = installHook(SKY_RENDER_SLOT, (void*)hookSkyRender, gOrigSkyRender);
+	if (result == HookFailed) {
+		setVariable("MarmaladeSkies::Loaded", "False");
+		print("MarmaladeSkies: could not install Sky::render hook.");
+		return;
+	}
+	if (result == HookProtectionError)
+		print("MarmaladeSkies: could not restore Sky::render page protection.");
 
 	setVariable("MarmaladeSkies::Loaded", "True");
 	if (*CONSOLE)
@@ -1786,18 +1836,16 @@ static void setup() {
 
 static void __stdcall onFrame() {
 	if (!gStarted) {
+		if (gBootstrap == HookFailed || !*CONSOLE) return;
 		gStarted = true;
-		// Unhook ENDFRAME_SLOT cleanly only if no later plugin chained on top of us.
-		if (*ENDFRAME_SLOT == (void*)frameHook) {
-			DWORD protect = 0;
-			if (VirtualProtect(ENDFRAME_SLOT, 4, PAGE_READWRITE, &protect)) {
-				*ENDFRAME_SLOT = gOldEndFrame;
-				VirtualProtect(ENDFRAME_SLOT, 4, protect, &protect);
-			}
-		}
+		if (gBootstrap == HookProtectionError)
+			print("MarmaladeSkies: could not restore endFrame page protection.");
 		addCommands();
 		setup();
 	}
+	// Stay in the chain. Rewriting this slot during plugin loading could drop a
+	// later hook. Reap stopped audio even while disabled or outside a mission.
+	gAudio.service();
 }
 
 __declspec(naked) static void frameHook() {
@@ -1816,12 +1864,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
 		gDllModule = hModule;
 		// Validate exact Tribes.exe signatures before touching any engine memory.
 		if (!isSupportedTribesExe()) return TRUE;
-		DWORD protect = 0;
-		if (VirtualProtect(ENDFRAME_SLOT, 4, PAGE_READWRITE, &protect)) {
-			gOldEndFrame = *ENDFRAME_SLOT;
-			*ENDFRAME_SLOT = (void*)frameHook;
-			VirtualProtect(ENDFRAME_SLOT, 4, protect, &protect);
-		}
+		InterlockedExchange(&gBootstrap, installHook(ENDFRAME_SLOT, (void*)frameHook, gOldEndFrame));
 	}
 	// Do NOT stop gAudio here (loader lock deadlock / teardown hazard; OS reclaims on exit).
 	return TRUE;

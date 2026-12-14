@@ -44,7 +44,7 @@ void main() {
     // Chromatic prismatic HDR feedback trail
     vec2 prevUv = wp + 0.5;
     vec2 tangent = vec2(-p.y, p.x) / max(r, 0.001);
-    vec2 disp = tangent * (0.0010 + uBeat * 0.0024);
+    vec2 disp = tangent * (0.0010 + uBeat * 0.0024) * step60;
     vec3 prev;
     prev.r = texture2D(uPrevFrame, prevUv + disp).r;
     prev.g = texture2D(uPrevFrame, prevUv).g;
@@ -77,7 +77,7 @@ void main() {
     float starGlow = exp(-dStar * 170.0) + 0.0005 / (dStar + 0.0018);
 
     float dSpoke = abs(kp.y - wave * 0.022 * r * 3.0);
-    float spokeGlow = exp(-dSpoke * 210.0) * smoothstep(0.45, 0.05, r) * (0.20 + uTreble * 1.1);
+    float spokeGlow = exp(-dSpoke * 210.0) * (1.0 - smoothstep(0.05, 0.45, r)) * (0.20 + uTreble * 1.1);
 
     vec3 cA = palette(uMidTime * 0.04 + r * 1.35);
     vec3 cB = palette(uMidTime * 0.04 + 0.45 - r * 0.95);
@@ -92,7 +92,7 @@ void main() {
     emit += mix(cA, vec3(1.0), 0.45) * heart;
 
     col += emit * step60;
-    col = min(col, vec3(3.0));
+    col = clamp(col, 0.0, 3.0);
 
     gl_FragColor = vec4(col, 1.0);
 }

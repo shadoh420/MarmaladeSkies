@@ -68,7 +68,7 @@ vec3 starLayer(vec3 d, float scale, float density, float t, float sparkle) {
     float twinkle = 0.65 + 0.35 * sin(t * (2.2 + rnd * 6.0) + rnd * 60.0);
     float bright = (0.0022 / (dist * dist + 0.0012)) * twinkle * (0.7 + sparkle * 1.1);
     vec3 tint = mix(vec3(0.65, 0.82, 1.0), vec3(1.0, 0.80, 0.58), fract(rnd * 37.2));
-    return tint * bright * smoothstep(0.45, 0.05, dist);
+    return tint * bright * (1.0 - smoothstep(0.05, 0.45, dist));
 }
 
 void main() {

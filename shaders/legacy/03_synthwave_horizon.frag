@@ -61,7 +61,7 @@ void main() {
         // Horizontal synthwave scanline cutouts across the lower half of the sun
         float sunY = (d.z - (sunDir.z - sunRad)) / (2.0 * sunRad);
         float stripes = sin((sunY - iTime * 0.05) * 42.0);
-        float cut = smoothstep(0.58, 0.12, sunY);
+        float cut = 1.0 - smoothstep(0.12, 0.58, sunY);
         float mask = step(-0.25 + cut * 0.75, stripes);
         vec3 sunCol = mix(vec3(1.0, 0.12, 0.48), vec3(1.0, 0.92, 0.28), clamp(sunY, 0.0, 1.0));
         col = mix(col, sunCol * (1.0 + uBeat * 0.35), mask);

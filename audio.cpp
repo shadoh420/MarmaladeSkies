@@ -4,6 +4,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <ksmedia.h>
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,7 +12,7 @@
 
 #pragma comment(lib, "ole32.lib")
 
-// Windows 10 21H2+ (Build 20348+) process loopback definitions, declared locally
+// Windows build 20348+ process loopback definitions, declared locally
 // so this builds cleanly regardless of Windows SDK header version.
 enum MS_AUDIOCLIENT_ACTIVATION_TYPE {
 	MS_AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
@@ -61,8 +62,8 @@ static ActivateAudioInterfaceAsyncFn getActivateAudioInterfaceAsync() {
 // default-device loopback automatically reattaches to the active output device.
 class DefaultDeviceNotifier : public IMMNotificationClient {
 public:
-	explicit DefaultDeviceNotifier(std::atomic<bool>* restartFlag)
-		: ref_(1), restartFlag_(restartFlag) {}
+	DefaultDeviceNotifier() : ref_(1), changes_(0) {}
+	unsigned int changes() const { return changes_.load(std::memory_order_acquire); }
 
 	ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref_); }
 	ULONG STDMETHODCALLTYPE Release() override {
@@ -86,16 +87,23 @@ public:
 	HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
 	HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 	HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
-		if (flow == eRender && role == eConsole && restartFlag_) {
-			restartFlag_->store(true, std::memory_order_release);
+		if (flow == eRender && role == eConsole) {
+			changes_.fetch_add(1, std::memory_order_release);
 		}
 		return S_OK;
 	}
 
 private:
 	LONG ref_;
-	std::atomic<bool>* restartFlag_;
+	std::atomic<unsigned int> changes_;
 };
+
+static DefaultDeviceNotifier* defaultDeviceNotifier() {
+	// Keep one reference for the process. A failed unregistration can leave the OS
+	// holding a callback pointer, so the callback also owns its change counter.
+	static DefaultDeviceNotifier* const notifier = new DefaultDeviceNotifier();
+	return notifier;
+}
 
 // Minimal COM completion handler for ActivateAudioInterfaceAsync.
 class LoopbackActivateHandler : public IActivateAudioInterfaceCompletionHandler {
@@ -144,9 +152,10 @@ public:
 		return S_OK;
 	}
 
-	bool wait(DWORD ms, IAudioClient** outClient) {
+	bool wait(HANDLE stopEvent, DWORD ms, IAudioClient** outClient) {
 		if (!event_) return false;
-		if (WaitForSingleObject(event_, ms) != WAIT_OBJECT_0) return false;
+		HANDLE events[] = { stopEvent, event_ };
+		if (WaitForMultipleObjects(2, events, FALSE, ms) != WAIT_OBJECT_0 + 1) return false;
 		if (FAILED(hr_) || !client_) return false;
 		*outClient = client_;
 		client_->AddRef();
@@ -171,7 +180,7 @@ static void fillStereo48kFloat(WAVEFORMATEX* fmt) {
 }
 
 // Try process-tree exclusion loopback (ignores Tribes.exe audio).
-static bool createProcessExcludeClient(IAudioClient** outClient, WAVEFORMATEX* outFmt) {
+static bool createProcessExcludeClient(HANDLE stopEvent, IAudioClient** outClient, WAVEFORMATEX* outFmt) {
 	ActivateAudioInterfaceAsyncFn fn = getActivateAudioInterfaceAsync();
 	if (!fn) return false;
 
@@ -193,7 +202,7 @@ static bool createProcessExcludeClient(IAudioClient** outClient, WAVEFORMATEX* o
 
 	bool ok = false;
 	IAudioClient* client = NULL;
-	if (SUCCEEDED(hr) && handler->wait(1500, &client)) {
+	if (SUCCEEDED(hr) && handler->wait(stopEvent, 1500, &client)) {
 		// Process loopback does not support GetMixFormat; specify IEEE float stereo 48 kHz.
 		fillStereo48kFloat(outFmt);
 
@@ -292,6 +301,20 @@ static bool createDefaultLoopbackClient(IMMDeviceEnumerator* enumerator, IAudioC
 	return true;
 }
 
+static bool startCapture(HANDLE stopEvent, IAudioClient*& client, IAudioCaptureClient*& capture) {
+	if (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+		HRESULT hr = client->GetService(__uuidof(IAudioCaptureClient), (void**)&capture);
+		if (SUCCEEDED(hr) && capture && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+			if (SUCCEEDED(client->Start())) return true;
+		}
+	}
+	if (capture) capture->Release();
+	client->Release();
+	capture = NULL;
+	client = NULL;
+	return false;
+}
+
 // ---------------------------------------------------------------------------------------
 // Precomputed Hann window & 1024-pt radix-2 Cooley-Tukey FFT twiddles (N = 1024)
 
@@ -351,18 +374,32 @@ static void fft1024(float* re, float* im) {
 // ---------------------------------------------------------------------------------------
 // AudioCapture
 
+static const int FFT_HOP = 512;
+static const DWORD AUDIO_STALE_MS = 150;
+
+static inline float clampf(float x, float lo, float hi) {
+	return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static inline float expSmoothFactor(float dt, float rate) {
+	return 1.0f - expf(-dt * rate);
+}
+
+static int bassBinEnd(int sampleRate) {
+	float binHz = fmaxf((float)sampleRate / 1024.0f, 1.0f);
+	return (int)clampf(250.0f / binHz, 2.0f, 507.0f);
+}
+
 AudioCapture::AudioCapture()
-	: thread_(NULL), stopEvent_(NULL), restartRequested_(false), excludeSelf_(true),
-	  running_(false), ringWrite_(0), ringSeq_(0), lastPacketTick_(0), sampleRate_(48000),
-	  lastRingSeq_(0), lastStale_(true), cachedRms_(0.0f),
-	  peakGain_(0.25f), avgRawBass_(0.01f), beatValue_(0.0f),
+	: thread_(NULL), stopEvent_(NULL), stopping_(false), startPending_(false),
+	  workerFailed_(false), restartRequested_(false), excludeSelf_(true), ring_{}, ringWrite_(0),
+	  samplesToAnalysis_(FFT_HOP), avgRawBass_(0.01f), latest_{}, pendingBeat_(0.0f),
+	  generation_(0), analysisSeq_(0), lastPacketTick_(0), hasPacket_(false), sampleRate_(48000),
+	  cached_{}, lastGeneration_(0), lastAnalysisSeq_(0), lastStale_(true),
+	  smoothFft_{}, peakGain_(0.25f), beatValue_(0.0f),
 	  bassSmooth_(0.0f), midSmooth_(0.0f), trebleSmooth_(0.0f), energySmooth_(0.0f),
 	  bassTime_(0.0), midTime_(0.0), trebleTime_(0.0), beatTime_(0.0) {
 	InitializeCriticalSection(&lock_);
-	memset(ring_, 0, sizeof(ring_));
-	memset(rawMag_, 0, sizeof(rawMag_));
-	memset(waveCache_, 0, sizeof(waveCache_));
-	memset(smoothFft_, 0, sizeof(smoothFft_));
 	strcpy_s(status_, "not started");
 }
 
@@ -374,37 +411,53 @@ AudioCapture::~AudioCapture() {
 }
 
 void AudioCapture::start(bool excludeGameAudio) {
-	if (thread_) return;
+	setExcludeGameAudio(excludeGameAudio);
+	if (!thread_ || stopping_ || workerFailed_.load(std::memory_order_acquire) ||
+		WaitForSingleObject(thread_, 0) == WAIT_OBJECT_0) {
+		startPending_ = true;
+	}
+	service();
+}
+
+void AudioCapture::stop() {
+	startPending_ = false;
+	if (!thread_) return;
+	if (!stopping_) {
+		stopping_ = true;
+		SetEvent(stopEvent_);
+		setStatus("WASAPI stopping");
+	}
+	service();
+}
+
+void AudioCapture::service() {
+	if (thread_) {
+		if (!stopping_ && !startPending_ && !workerFailed_.load(std::memory_order_acquire)) return;
+		if (WaitForSingleObject(thread_, 0) != WAIT_OBJECT_0) return;
+		CloseHandle(thread_);
+		CloseHandle(stopEvent_);
+		thread_ = NULL;
+		stopEvent_ = NULL;
+		if (stopping_) setStatus("stopped");
+		stopping_ = false;
+	}
+	if (!startPending_) return;
+	startPending_ = false;
 	ensureFftTables();
-	excludeSelf_.store(excludeGameAudio, std::memory_order_release);
+	workerFailed_.store(false, std::memory_order_release);
 	restartRequested_.store(false, std::memory_order_release);
 	stopEvent_ = CreateEventW(NULL, TRUE, FALSE, NULL);
-	if (!stopEvent_) return;
+	if (!stopEvent_) {
+		setStatus("WASAPI stop event creation failed");
+		return;
+	}
+	setStatus("WASAPI starting");
 	thread_ = CreateThread(NULL, 0, threadProc, this, 0, NULL);
 	if (!thread_) {
 		CloseHandle(stopEvent_);
 		stopEvent_ = NULL;
+		setStatus("WASAPI worker creation failed");
 	}
-}
-
-void AudioCapture::stop() {
-	if (!thread_) return;
-	if (stopEvent_) SetEvent(stopEvent_);
-	WaitForSingleObject(thread_, 2000);
-	CloseHandle(thread_);
-	thread_ = NULL;
-	if (stopEvent_) {
-		CloseHandle(stopEvent_);
-		stopEvent_ = NULL;
-	}
-	running_.store(false, std::memory_order_release);
-	EnterCriticalSection(&lock_);
-	lastPacketTick_ = 0;
-	memset(ring_, 0, sizeof(ring_));
-	ringWrite_ = 0;
-	ringSeq_++;
-	strcpy_s(status_, "stopped");
-	LeaveCriticalSection(&lock_);
 }
 
 void AudioCapture::setExcludeGameAudio(bool exclude) {
@@ -421,29 +474,105 @@ void AudioCapture::statusText(char* out, size_t outSize) const {
 	LeaveCriticalSection(&lock_);
 }
 
+void AudioCapture::setStatus(const char* status, HANDLE unlessStopped) {
+	EnterCriticalSection(&lock_);
+	if (!unlessStopped || WaitForSingleObject(unlessStopped, 0) == WAIT_TIMEOUT) {
+		strncpy_s(status_, status, _TRUNCATE);
+	}
+	LeaveCriticalSection(&lock_);
+}
+
 DWORD WINAPI AudioCapture::threadProc(LPVOID param) {
 	AudioCapture* self = (AudioCapture*)param;
+	const HANDLE stopEvent = self->stopEvent_;
 	HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-	self->runLoop();
-	if (SUCCEEDED(co)) CoUninitialize();
+	if (FAILED(co)) {
+		self->setStatus("WASAPI COM initialization failed", stopEvent);
+		self->workerFailed_.store(true, std::memory_order_release);
+		return 0;
+	}
+	self->runLoop(stopEvent);
+	CoUninitialize();
 	return 0;
+}
+
+void AudioCapture::resetCaptureHistory(int sampleRate) {
+	memset(ring_, 0, sizeof(ring_));
+	ringWrite_ = 0;
+	samplesToAnalysis_ = FFT_HOP;
+	avgRawBass_ = 0.01f;
+	EnterCriticalSection(&lock_);
+	latest_ = {};
+	pendingBeat_ = 0.0f;
+	hasPacket_ = false;
+	sampleRate_ = sampleRate;
+	++generation_;
+	LeaveCriticalSection(&lock_);
+}
+
+void AudioCapture::resetRenderHistory() {
+	cached_ = {};
+	memset(smoothFft_, 0, sizeof(smoothFft_));
+	peakGain_ = 0.25f;
+	beatValue_ = 0.0f;
+	bassSmooth_ = 0.0f;
+	midSmooth_ = 0.0f;
+	trebleSmooth_ = 0.0f;
+	energySmooth_ = 0.0f;
 }
 
 void AudioCapture::pushMonoSamples(const float* samples, int count) {
 	if (count <= 0) return;
-	EnterCriticalSection(&lock_);
-	DWORD now = GetTickCount();
-	// Zero stale pre-pause audio so resuming playback never injects a phantom spike.
-	if (lastPacketTick_ == 0 || (now - lastPacketTick_) > 150) {
-		memset(ring_, 0, sizeof(ring_));
-		ringWrite_ = 0;
-	}
+	const ULONGLONG now = GetTickCount64();
+	if (hasPacket_ && now - lastPacketTick_ > AUDIO_STALE_MS) resetCaptureHistory(sampleRate_);
+
+	AnalysisFrame frame;
+	bool analyzed = false;
+	float strongestKick = 0.0f;
 	for (int i = 0; i < count; i++) {
-		ring_[ringWrite_] = samples[i];
-		ringWrite_ = (ringWrite_ + 1) & (RING_SIZE - 1);
+		// Keep downmix headroom while bounding out-of-range driver float samples.
+		ring_[ringWrite_] = isfinite(samples[i]) ? clampf(samples[i], -64.0f, 64.0f) : 0.0f;
+		ringWrite_ = (ringWrite_ + 1) & 1023;
+		if (--samplesToAnalysis_ != 0) continue;
+		samplesToAnalysis_ = FFT_HOP;
+
+		float re[1024];
+		float im[1024] = {};
+		float sumSq = 0.0f;
+		for (int j = 0; j < 1024; j++) {
+			float sample = ring_[(ringWrite_ + j) & 1023];
+			re[j] = sample * gHannWin[j];
+			if (j >= 512) {
+				frame.wave[j - 512] = sample;
+				sumSq += sample * sample;
+			}
+		}
+		frame.rms = sqrtf(sumSq * (1.0f / 512.0f));
+		fft1024(re, im);
+		for (int bin = 0; bin < 512; bin++) {
+			frame.magnitude[bin] = sqrtf(re[bin] * re[bin] + im[bin] * im[bin]) * (2.0f / 1024.0f);
+		}
+
+		const int bassEnd = bassBinEnd(sampleRate_);
+		float bass = 0.0f;
+		for (int bin = 1; bin <= bassEnd; bin++) bass += frame.magnitude[bin];
+		bass /= (float)bassEnd;
+		const float hopSeconds = (float)FFT_HOP / (float)sampleRate_;
+		avgRawBass_ += (bass - avgRawBass_) * expSmoothFactor(hopSeconds, 2.2f);
+		const float ratio = bass / fmaxf(avgRawBass_, 0.002f);
+		if (bass > 0.003f && ratio > 1.35f) {
+			strongestKick = fmaxf(strongestKick, clampf((ratio - 1.35f) * 1.1f, 0.0f, 1.0f));
+		}
+		analyzed = true;
 	}
-	ringSeq_++;
+	EnterCriticalSection(&lock_);
+	if (analyzed) {
+		latest_ = frame;
+		pendingBeat_ = fmaxf(pendingBeat_, strongestKick);
+		++analysisSeq_;
+	}
 	lastPacketTick_ = now;
+	hasPacket_ = true;
 	LeaveCriticalSection(&lock_);
 }
 
@@ -456,59 +585,50 @@ static inline float downmixChannels(const float* frame, int ch) {
 	return sum;
 }
 
-void AudioCapture::runLoop() {
+void AudioCapture::runLoop(HANDLE stopEvent) {
 	float monoBuf[2048];
 
 	IMMDeviceEnumerator* enumerator = NULL;
 	DefaultDeviceNotifier* notifier = NULL;
-	HRESULT enumHr = CoCreateInstance(
-		__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL,
-		__uuidof(IMMDeviceEnumerator), (void**)&enumerator);
-	if (SUCCEEDED(enumHr) && enumerator) {
-		notifier = new DefaultDeviceNotifier(&restartRequested_);
-		if (FAILED(enumerator->RegisterEndpointNotificationCallback(notifier))) {
-			notifier->Release();
-			notifier = NULL;
-		}
-	} else {
-		enumerator = NULL;
-	}
+	bool registered = false;
+	ULONGLONG notifyRetryTick = 0;
+	auto retryNotificationRegistration = [&]() {
+		if (registered || !enumerator) return;
+		const ULONGLONG now = GetTickCount64();
+		if (now < notifyRetryTick) return;
+		notifyRetryTick = now + 1000;
+		notifier = defaultDeviceNotifier();
+		registered = SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(notifier));
+	};
 
-	while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
+	while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
 		restartRequested_.store(false, std::memory_order_release);
 
 		IAudioClient* client = NULL;
-		WAVEFORMATEX fmt;
-		memset(&fmt, 0, sizeof(fmt));
-
-		bool wantExclude = excludeSelf_.load(std::memory_order_acquire);
-		bool excluded = false;
-
-		if (wantExclude && createProcessExcludeClient(&client, &fmt)) {
-			excluded = true;
-		} else if (!createDefaultLoopbackClient(enumerator, &client, &fmt)) {
-			EnterCriticalSection(&lock_);
-			strcpy_s(status_, "WASAPI init failed (retrying)");
-			LeaveCriticalSection(&lock_);
-			running_.store(false, std::memory_order_release);
-			if (WaitForSingleObject(stopEvent_, 1000) == WAIT_OBJECT_0) break;
-			continue;
-		}
+		WAVEFORMATEX fmt = {};
 
 		IAudioCaptureClient* capture = NULL;
-		HRESULT hr = client->GetService(__uuidof(IAudioCaptureClient), (void**)&capture);
-		if (FAILED(hr) || !capture) {
-			client->Release();
-			if (WaitForSingleObject(stopEvent_, 500) == WAIT_OBJECT_0) break;
-			continue;
-		}
+		const bool wantExclude = excludeSelf_.load(std::memory_order_acquire);
+		const bool excluded = wantExclude && createProcessExcludeClient(stopEvent, &client, &fmt) &&
+			startCapture(stopEvent, client, capture);
+		unsigned int endpointChanges = 0;
 
-		hr = client->Start();
-		if (FAILED(hr)) {
-			capture->Release();
-			client->Release();
-			if (WaitForSingleObject(stopEvent_, 500) == WAIT_OBJECT_0) break;
-			continue;
+		if (!excluded) {
+			if (WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT) break;
+			if (!enumerator) {
+				HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), NULL, CLSCTX_ALL,
+					__uuidof(IMMDeviceEnumerator), (void**)&enumerator);
+				if (FAILED(hr)) enumerator = NULL;
+			}
+			retryNotificationRegistration();
+			if (notifier) endpointChanges = notifier->changes();
+			if (!createDefaultLoopbackClient(enumerator, &client, &fmt) ||
+				!startCapture(stopEvent, client, capture)) {
+				if (WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT) break;
+				setStatus("WASAPI capture startup failed (retrying)", stopEvent);
+				if (WaitForSingleObject(stopEvent, 1000) != WAIT_TIMEOUT) break;
+				continue;
+			}
 		}
 
 		const int ch = (fmt.nChannels > 0) ? fmt.nChannels : 2;
@@ -517,37 +637,46 @@ void AudioCapture::runLoop() {
 		const bool isPcm24 = (fmt.wFormatTag == WAVE_FORMAT_PCM && fmt.wBitsPerSample == 24);
 		const bool isPcm32 = (fmt.wFormatTag == WAVE_FORMAT_PCM && fmt.wBitsPerSample == 32);
 		const bool formatSupported = isFloat32 || isPcm16 || isPcm24 || isPcm32;
+		const int sampleRate = (int)fmt.nSamplesPerSec > 0 ? (int)fmt.nSamplesPerSec : 48000;
+		resetCaptureHistory(sampleRate);
 
-		EnterCriticalSection(&lock_);
-		sampleRate_ = (fmt.nSamplesPerSec > 0) ? (int)fmt.nSamplesPerSec : 48000;
+		char status[sizeof(status_)];
 		if (formatSupported) {
-			snprintf(status_, sizeof(status_), "WASAPI %s (%d Hz, %d ch, %d-bit)",
-				excluded ? "loopback (Tribes SFX excluded)" : "system loopback",
-				(int)fmt.nSamplesPerSec, (int)fmt.nChannels, (int)fmt.wBitsPerSample);
+			const char* mode = excluded ? "loopback (Tribes SFX excluded)" :
+				(wantExclude ? "system loopback fallback (includes Tribes SFX)" : "system loopback");
+			snprintf(status, sizeof(status), "WASAPI %s (%d Hz, %d ch, %d-bit)",
+				mode, sampleRate, (int)fmt.nChannels, (int)fmt.wBitsPerSample);
 		} else {
-			snprintf(status_, sizeof(status_), "WASAPI unsupported format (tag=%u, %d-bit, %d ch)",
+			snprintf(status, sizeof(status), "WASAPI unsupported format (tag=%u, %d-bit, %d ch)",
 				(unsigned)fmt.wFormatTag, (int)fmt.wBitsPerSample, (int)fmt.nChannels);
 		}
-		LeaveCriticalSection(&lock_);
+		setStatus(status, stopEvent);
 
-		running_.store(formatSupported, std::memory_order_release);
-
-		while (WaitForSingleObject(stopEvent_, 8) != WAIT_OBJECT_0) {
+		HRESULT hr = S_OK;
+		while (WaitForSingleObject(stopEvent, 8) == WAIT_TIMEOUT) {
 			if (restartRequested_.load(std::memory_order_acquire))
 				break;
+			if (!excluded) {
+				const bool wasRegistered = registered;
+				retryNotificationRegistration();
+				// Reopen once if tracking recovered, since a change may have gone unreported.
+				if (!wasRegistered && registered) break;
+				if (notifier && notifier->changes() != endpointChanges) break;
+			}
 
 			UINT32 packetFrames = 0;
 			hr = capture->GetNextPacketSize(&packetFrames);
 			if (FAILED(hr))
 				break; // Device changed or invalidated -> re-init
 
-			while (packetFrames > 0) {
+			while (packetFrames > 0 && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
 				BYTE* data = NULL;
 				UINT32 frames = 0;
 				DWORD flags = 0;
 				hr = capture->GetBuffer(&data, &frames, &flags, NULL, NULL);
 				if (FAILED(hr))
 					break;
+				if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) resetCaptureHistory(sampleRate);
 
 				UINT32 offset = 0;
 				while (offset < frames) {
@@ -610,7 +739,8 @@ void AudioCapture::runLoop() {
 					offset += chunk;
 				}
 
-				capture->ReleaseBuffer(frames);
+				hr = capture->ReleaseBuffer(frames);
+				if (FAILED(hr)) break;
 				hr = capture->GetNextPacketSize(&packetFrames);
 				if (FAILED(hr))
 					break;
@@ -619,86 +749,41 @@ void AudioCapture::runLoop() {
 				break;
 		}
 
+		resetCaptureHistory(sampleRate);
 		client->Stop();
 		capture->Release();
 		client->Release();
-		running_.store(false, std::memory_order_release);
-	}
-
-	if (enumerator) {
-		if (notifier) {
-			enumerator->UnregisterEndpointNotificationCallback(notifier);
-			notifier->Release();
+		if (FAILED(hr) && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+			setStatus("WASAPI capture interrupted (retrying)", stopEvent);
+			if (WaitForSingleObject(stopEvent, 500) != WAIT_TIMEOUT) break;
 		}
-		enumerator->Release();
 	}
-}
 
-static inline float clampf(float x, float lo, float hi) {
-	return x < lo ? lo : (x > hi ? hi : x);
-}
-
-static inline float expSmoothFactor(float dt, float rate) {
-	return 1.0f - expf(-dt * rate);
+	if (registered) enumerator->UnregisterEndpointNotificationCallback(notifier);
+	if (enumerator) enumerator->Release();
 }
 
 void AudioCapture::updateSnapshot(double dt, float gain, float speed, AudioSnapshot& out) {
-	ensureFftTables();
-
-	if (dt < 0.0) dt = 0.0;
+	if (!isfinite(dt) || dt < 0.0) dt = 0.0;
 	if (dt > 0.1) dt = 0.1;
-	float fdt = (float)dt;
-
-	int sampleRate = 48000;
-	bool stale = false;
-	bool needFft = false;
-	float re[1024];
-	float im[1024];
+	const float fdt = (float)dt;
+	gain = clampf(isfinite(gain) ? gain : 1.0f, 0.05f, 10.0f);
+	speed = isfinite(speed) ? fmaxf(speed, 0.0f) : 1.0f;
 
 	EnterCriticalSection(&lock_);
-	DWORD now = GetTickCount();
-	stale = (lastPacketTick_ == 0) || ((now - lastPacketTick_) > 150);
-	sampleRate = sampleRate_;
-	unsigned int seq = ringSeq_;
-	if (seq != lastRingSeq_ || stale != lastStale_) {
-		needFft = true;
-		lastRingSeq_ = seq;
-		lastStale_ = stale;
-		int w = ringWrite_;
-		if (stale) {
-			memset(re, 0, sizeof(re));
-			memset(waveCache_, 0, sizeof(waveCache_));
-		} else {
-			for (int i = 0; i < 1024; i++) {
-				int idx = (w - 1024 + i) & (RING_SIZE - 1);
-				re[i] = ring_[idx] * gHannWin[i];
-			}
-			for (int i = 0; i < 512; i++) {
-				int idx = (w - 512 + i) & (RING_SIZE - 1);
-				waveCache_[i] = ring_[idx];
-			}
-		}
-	}
+	const bool stale = stopping_ || !hasPacket_ || GetTickCount64() - lastPacketTick_ > AUDIO_STALE_MS;
+	const int sampleRate = sampleRate_;
+	const bool reset = generation_ != lastGeneration_ || (stale && !lastStale_);
+	if (reset) resetRenderHistory();
+	if (!stale && (reset || analysisSeq_ != lastAnalysisSeq_)) cached_ = latest_;
+	const float newKick = stale ? 0.0f : pendingBeat_;
+	pendingBeat_ = 0.0f;
+	lastGeneration_ = generation_;
+	lastAnalysisSeq_ = analysisSeq_;
+	lastStale_ = stale;
 	LeaveCriticalSection(&lock_);
 
-	if (needFft) {
-		if (stale) {
-			memset(rawMag_, 0, sizeof(rawMag_));
-			cachedRms_ = 0.0f;
-		} else {
-			float sumSq = 0.0f;
-			for (int i = 0; i < 512; i++) sumSq += waveCache_[i] * waveCache_[i];
-			cachedRms_ = sqrtf(sumSq * (1.0f / 512.0f));
-
-			memset(im, 0, sizeof(im));
-			fft1024(re, im);
-			for (int i = 0; i < 512; i++) {
-				rawMag_[i] = sqrtf(re[i] * re[i] + im[i] * im[i]) * (2.0f / 1024.0f);
-			}
-		}
-	}
-
-	float rms = cachedRms_;
+	const float rms = cached_.rms;
 
 	// Fast attack, slow release AGC (framerate-independent exponential smoothing)
 	float targetPeak = rms * 2.5f;
@@ -715,7 +800,7 @@ void AudioCapture::updateSnapshot(double dt, float gain, float speed, AudioSnaps
 	for (int i = 0; i < 512; i++) {
 		// Slight high-frequency tilt compensation so treble stays visible
 		float tilt = 1.0f + 2.5f * ((float)i / 512.0f);
-		float scaled = rawMag_[i] * normScale * tilt * 6.0f;
+		float scaled = cached_.magnitude[i] * normScale * tilt * 6.0f;
 		// Soft log compression
 		float v = logf(1.0f + scaled * 4.0f) * 0.45f;
 		v = clampf(v, 0.0f, 1.0f);
@@ -724,30 +809,23 @@ void AudioCapture::updateSnapshot(double dt, float gain, float speed, AudioSnaps
 		smoothFft_[i] = cur + (v - cur) * (v > cur ? attack : release);
 		out.tex[0][i] = (unsigned char)(clampf(smoothFft_[i], 0.0f, 1.0f) * 255.0f + 0.5f);
 
-		float wv = clampf(waveCache_[i] * normScale * 0.85f + 0.5f, 0.0f, 1.0f);
+		float wv = clampf(cached_.wave[i] * normScale * 0.85f + 0.5f, 0.0f, 1.0f);
 		out.tex[1][i] = (unsigned char)(wv * 255.0f + 0.5f);
 	}
 
 	// Band averages using actual sample rate (safely clamped to valid bin indices)
-	float binHz = (float)sampleRate / 1024.0f;
-	if (binHz < 1.0f) binHz = 1.0f;
-	int bassEnd = (int)(250.0f / binHz);
+	float binHz = fmaxf((float)sampleRate / 1024.0f, 1.0f);
+	int bassEnd = bassBinEnd(sampleRate);
 	int midEnd = (int)(2200.0f / binHz);
 	int trebleEnd = (int)(12000.0f / binHz);
-	if (bassEnd < 2) bassEnd = 2;
-	if (bassEnd > 507) bassEnd = 507;
 	if (midEnd <= bassEnd) midEnd = bassEnd + 2;
 	if (midEnd > 509) midEnd = 509;
 	if (trebleEnd <= midEnd) trebleEnd = midEnd + 1;
 	if (trebleEnd > 511) trebleEnd = 511;
 
-	float bass = 0.0f, mid = 0.0f, treble = 0.0f, rawBass = 0.0f;
-	for (int i = 1; i <= bassEnd; i++) {
-		bass += smoothFft_[i];
-		rawBass += rawMag_[i];
-	}
+	float bass = 0.0f, mid = 0.0f, treble = 0.0f;
+	for (int i = 1; i <= bassEnd; i++) bass += smoothFft_[i];
 	bass /= (float)bassEnd;
-	rawBass /= (float)bassEnd;
 	for (int i = bassEnd + 1; i <= midEnd; i++) mid += smoothFft_[i];
 	mid /= (float)(midEnd - bassEnd);
 	for (int i = midEnd + 1; i <= trebleEnd; i++) treble += smoothFft_[i];
@@ -763,15 +841,8 @@ void AudioCapture::updateSnapshot(double dt, float gain, float speed, AudioSnaps
 	trebleSmooth_ += (treble - trebleSmooth_) * (treble > trebleSmooth_ ? bandAtk : bandRel);
 	energySmooth_ += (energy - energySmooth_) * (energy > energySmooth_ ? bandAtk : bandRel);
 
-	// Beat pulse: measured on raw (pre-AGC, pre-log) bass so AGC and SetGain never fight kicks
-	avgRawBass_ += (rawBass - avgRawBass_) * expSmoothFactor(fdt, 2.2f);
-	float refBass = (avgRawBass_ > 0.002f) ? avgRawBass_ : 0.002f;
-	float ratio = rawBass / refBass;
-	if (ratio > 1.35f && rawBass > 0.003f) {
-		float kick = clampf((ratio - 1.35f) * 1.1f, 0.0f, 1.0f);
-		if (kick > beatValue_) beatValue_ = kick;
-	}
-	beatValue_ *= expf(-fdt * 5.2f);
+	// Decay the displayed pulse, then apply the strongest new sample-driven kick once.
+	beatValue_ = fmaxf(beatValue_ * expf(-fdt * 5.2f), newKick);
 
 	// Audio-integrated clocks accumulated in double with dt * speed (never teleports on SetSpeed)
 	double sdt = dt * (double)speed;
@@ -785,9 +856,9 @@ void AudioCapture::updateSnapshot(double dt, float gain, float speed, AudioSnaps
 	out.treble = trebleSmooth_;
 	out.energy = energySmooth_;
 	out.beat = beatValue_;
-	out.bassTime = (float)bassTime_;
-	out.midTime = (float)midTime_;
-	out.trebleTime = (float)trebleTime_;
-	out.beatTime = (float)beatTime_;
+	out.bassTime = (float)fmin(bassTime_, (double)FLT_MAX);
+	out.midTime = (float)fmin(midTime_, (double)FLT_MAX);
+	out.trebleTime = (float)fmin(trebleTime_, (double)FLT_MAX);
+	out.beatTime = (float)fmin(beatTime_, (double)FLT_MAX);
 	out.sampleRate = sampleRate;
 }

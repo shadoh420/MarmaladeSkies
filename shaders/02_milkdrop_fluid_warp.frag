@@ -50,7 +50,7 @@ void main() {
     // 2. Chromatic advection + frame-rate independent sharpening
     vec2 prevUv = wp + 0.5;
     vec2 radialDir = p / max(r, 0.001);
-    vec2 chroma = radialDir * (0.0012 + uBeat * 0.0028 + uTreble * 0.0012);
+    vec2 chroma = radialDir * (0.0012 + uBeat * 0.0028 + uTreble * 0.0012) * step60;
 
     vec3 centerCol;
     centerCol.r = texture2D(uPrevFrame, prevUv + chroma).r;

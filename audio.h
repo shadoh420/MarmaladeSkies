@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 // Captures system audio via WASAPI loopback (optionally excluding Tribes.exe's own audio
-// on Windows 10 21H2+ / Windows 11) and produces a 512x2 Shadertoy-compatible audio texture:
+// on supported Windows builds) and produces a 512x2 Shadertoy-compatible audio texture:
 //   row 0 (y = 0): 512-bin log-magnitude FFT spectrum [0..255]
 //   row 1 (y = 1): 512-sample time-domain waveform   [0..255] (128 = silence)
 // plus smoothed band levels (bass, mid, treble, energy, beat) with automatic gain control.
@@ -29,8 +29,9 @@ public:
 	~AudioCapture();
 
 	void start(bool excludeGameAudio);
-	// Safe to call from the game thread (e.g. Disable()); NEVER call from DllMain.
+	// Call start, stop and service on the game thread, outside DllMain.
 	void stop();
+	void service();
 	void setExcludeGameAudio(bool exclude);
 
 	// Call once per render frame on the game thread.
@@ -41,35 +42,49 @@ public:
 
 private:
 	static DWORD WINAPI threadProc(LPVOID param);
-	void runLoop();
+	void runLoop(HANDLE stopEvent);
+	void setStatus(const char* status, HANDLE unlessStopped = NULL);
+	void resetCaptureHistory(int sampleRate);
+	void resetRenderHistory();
 	void pushMonoSamples(const float* samples, int count);
 
 	mutable CRITICAL_SECTION lock_;
 	HANDLE thread_;
 	HANDLE stopEvent_;
+	bool stopping_;
+	bool startPending_;
+	std::atomic<bool> workerFailed_;
 	std::atomic<bool> restartRequested_;
 	std::atomic<bool> excludeSelf_;
-	std::atomic<bool> running_;
 	char status_[128];
 
-	// Ring buffer written by audio thread, read by render thread.
-	static const int RING_SIZE = 4096;
-	float ring_[RING_SIZE];
+	// Worker-owned analysis history. The FFT covers overlapping 1024-sample windows.
+	float ring_[1024];
 	int ringWrite_;
-	unsigned int ringSeq_;
-	DWORD lastPacketTick_;
+	int samplesToAnalysis_;
+	float avgRawBass_;
+
+	struct AnalysisFrame {
+		float magnitude[512];
+		float wave[512];
+		float rms;
+	};
+	// Published by the worker and copied by the game thread under lock_.
+	AnalysisFrame latest_;
+	float pendingBeat_;
+	unsigned int generation_;
+	unsigned int analysisSeq_;
+	ULONGLONG lastPacketTick_;
+	bool hasPacket_;
 	int sampleRate_;
 
-	// Render-thread cached FFT & analysis state.
-	unsigned int lastRingSeq_;
+	// Render-thread analysis and smoothing. Clocks survive capture generations.
+	AnalysisFrame cached_;
+	unsigned int lastGeneration_;
+	unsigned int lastAnalysisSeq_;
 	bool lastStale_;
-	float rawMag_[512];
-	float waveCache_[512];
-	float cachedRms_;
-
 	float smoothFft_[512];
 	float peakGain_;
-	float avgRawBass_;
 	float beatValue_;
 	float bassSmooth_;
 	float midSmooth_;

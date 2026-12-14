@@ -37,7 +37,7 @@ void main() {
 
     // Subtle RGB chromatic trail offset on beats
     vec2 prevUv = wp + 0.5;
-    vec2 chroma = normalize(p + vec2(1e-4)) * (0.0015 + uBeat * 0.004);
+    vec2 chroma = normalize(p + vec2(1e-4)) * (0.0015 + uBeat * 0.004) * step60;
     vec3 prev;
     prev.r = texture2D(uPrevFrame, prevUv + chroma).r;
     prev.g = texture2D(uPrevFrame, prevUv).g;
