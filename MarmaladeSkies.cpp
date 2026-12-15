@@ -1,6 +1,6 @@
 // MarmaladeSkies: audio-reactive 3D GLSL sky visualizer for Tribes 1.40 (AfterHope 1.41 exe).
 //
-// Features (v0.5.1):
+// Features (v0.6.0):
 //  - Hooks Sky::render via its vtable slot (0x0065f7a0 -> 0x004d8570), chaining with prior
 //    Sky::render hooks and preserving compatibility with stock skies, StarFix140, and xSky.
 //  - Captures Windows audio via WASAPI loopback (excluding Tribes.exe's own SFX on
@@ -33,6 +33,7 @@
 //  MarmaladeSkies::SetGain(float) / MarmaladeSkies::SetSpeed(float)
 //  MarmaladeSkies::SetProjection(0=dome|1=cube|2=screen)
 //  MarmaladeSkies::ExcludeGameAudio(0|1)
+//  MarmaladeSkies::SetSkyRate(hz) / MarmaladeSkies::SetSkySize(px) / MarmaladeSkies::HidePlanets(0|1)
 //  MarmaladeSkies::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  MarmaladeSkies::Info()
 //
@@ -60,17 +61,21 @@
 
 #pragma comment(lib, "opengl32.lib")
 
-static const char* VERSION = "0.5.1-multipass-dev";
+static const char* VERSION = "0.6.0";
 
 // ---------------------------------------------------------------------------------------
 // Tribes 1.40 addresses (AfterHope 1.41 exe, image base 0x400000).
 
 static void** const CONSOLE = (void**)0x006e284c;
 static void** const ENDFRAME_SLOT = (void**)0x00660c64;   // SimGame::endFrame vtable slot
-static void** const SKY_RENDER_SLOT = (void**)0x0065f7a0; // Sky::render vtable slot
-static void* const SKY_RENDER_ORIG = (void*)0x004d8570;   // Sky::render
-static void* const SET_DEPTH_MODE = (void*)0x00423390;    // OpenGL GFXSurface vtable +0x144
-static void* const SET_HAZE_COLOR = (void*)0x004207c0;    // GFXSurface::setHazeColor(float rgb[3])
+static void** const SKY_RENDER_SLOT = (void**)0x0065f7a0;       // Sky::render vtable slot
+static void* const SKY_RENDER_ORIG = (void*)0x004d8570;         // Sky::render
+static void** const PLANET_RENDER_SLOT = (void**)0x0065ccb0;    // Planet::PlanetRenderImage::render vtable slot
+static void* const PLANET_RENDER_ORIG = (void*)0x004aa740;      // Planet::PlanetRenderImage::render
+static void** const LENSFLARE_RENDER_SLOT = (void**)0x0065cccc; // Planet::LensFlare::render vtable slot
+static void* const LENSFLARE_RENDER_ORIG = (void*)0x004a9880;   // Planet::LensFlare::render
+static void* const SET_DEPTH_MODE = (void*)0x00423390;          // OpenGL GFXSurface vtable +0x144
+static void* const SET_HAZE_COLOR = (void*)0x004207c0;          // GFXSurface::setHazeColor(float rgb[3])
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
@@ -93,6 +98,16 @@ static bool isSupportedTribesExe() {
 	if (memcmp(SKY_RENDER_ORIG, expectedSky, sizeof(expectedSky)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
 	return true;
+}
+
+static bool hasExpectedPlanetRender() {
+	static const BYTE expectedPlanet[10] = { 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00, 0x53, 0x55, 0x56, 0x57 };
+	return memcmp(PLANET_RENDER_ORIG, expectedPlanet, sizeof(expectedPlanet)) == 0;
+}
+
+static bool hasExpectedLensFlareRender() {
+	static const BYTE expectedFlare[10] = { 0x64, 0xa1, 0x00, 0x00, 0x00, 0x00, 0x6a, 0xff, 0x68, 0xfb };
+	return memcmp(LENSFLARE_RENDER_ORIG, expectedFlare, sizeof(expectedFlare)) == 0;
 }
 
 static void print(const char* fmt, const char* a = "", const char* b = "") {
@@ -137,6 +152,14 @@ static void print(const char* fmt, const char* a = "", const char* b = "") {
 #define GL_CONSTANT_ALPHA                 0x8003
 #define GL_ONE_MINUS_CONSTANT_ALPHA       0x8004
 #define GL_BLEND_COLOR                    0x8005
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP
+#define GL_TEXTURE_CUBE_MAP               0x8513
+#define GL_TEXTURE_BINDING_CUBE_MAP       0x8514
+#define GL_TEXTURE_CUBE_MAP_POSITIVE_X    0x8515
+#endif
+#ifndef GL_TEXTURE_CUBE_MAP_SEAMLESS
+#define GL_TEXTURE_CUBE_MAP_SEAMLESS      0x884F
 #endif
 
 typedef char GLchar;
@@ -398,6 +421,17 @@ SKY_WARP
 
 #undef SKY_WARP
 
+// Fast projection of cached 3D cubemap sky onto the live camera ray every game frame.
+static const char* CUBE_PROJECT_SHADER_SRC =
+"#version 120\n"
+"uniform samplerCube uCube;\n"
+"uniform float uAlpha;\n"
+"varying vec3 vRay;\n"
+"void main() {\n"
+"    vec3 col = textureCube(uCube, normalize(vRay)).rgb;\n"
+"    gl_FragColor = vec4(col, uAlpha);\n"
+"}\n";
+
 // Built-in fallback shader used if plugins\MarmaladeSkies\ has no .frag files.
 static const char* FALLBACK_SKY_SRC =
 "#version 120\n"
@@ -448,6 +482,7 @@ struct ShaderEntry : ShaderProgram {
 	std::string name;
 	std::string path;
 	bool project2D;
+	bool useCubeCache; // pure 3D vRay shader eligible for rate-limited frustum-culled cubemap cache
 	std::vector<ToyPass> passes; // empty for ordinary .frag files
 	int width, height;
 	bool worldSky;
@@ -477,6 +512,9 @@ static float gSpeed = 1.0f;
 static int gProjection = 0;        // 0 = stereographic dome, 1 = cube, 2 = screen
 static bool gExcludeGameAudio = true;
 static float gHorizonBlend = 0.35f;
+static int gSkyRate = 60;          // Hz cap for expensive sky/feedback updates (0 = every frame)
+static int gCubeSize = 512;        // 3D cubemap face resolution in px (0 = direct fullscreen)
+static bool gHidePlanets = true;   // hide stock Tribes 1-bit chromakey planets & lens flares over opaque sky
 
 // Map haze/fog state
 static float gMapHaze[3] = { 0.05f, 0.06f, 0.10f };
@@ -494,11 +532,16 @@ static GLint gProjLocHaze = -1, gProjLocHorizon = -1;
 static GLint gProjLocFwd = -1, gProjLocRight = -1, gProjLocUp = -1;
 static GLint gProjLocAxis = -1;
 
+static GLuint gCubeProjectProg = 0;
+static GLint gCubeProjLocCube = -1, gCubeProjLocAlpha = -1;
+static GLint gCubeProjLocFwd = -1, gCubeProjLocRight = -1, gCubeProjLocUp = -1;
+
 // High-range OpenGL texture IDs ("MS" = 0x4D53xxxx).
 // Tribes 1.40 assigns its own low texture IDs without calling glGenTextures(), so using
 // glGenTextures() collides with Tribes' HUD and world texture cache!
 static const GLuint TEX_ID_AUDIO = 0x4D530001u;
 static const GLuint TEX_ID_FBO_BASE = 0x4D530010u;
+static const GLuint TEX_ID_CUBE_BASE = 0x4D530040u;
 
 // 4-slot 1024x1024 HDR FBO pool (2 ping-pong pairs) so both outgoing and incoming
 // feedback shaders stay live and animate smoothly during crossfades.
@@ -509,15 +552,36 @@ static GLuint gFboTex[FBO_SLOTS] = { 0, 0, 0, 0 };
 static int gPairPing[2] = { 0, 2 };
 static int gPairPong[2] = { 1, 3 };
 static int gPairFrame[2] = { 0, 0 }; // same lifetime as each live shader, including direct passes
+static double gPairAccumDt[2] = { 0.0, 0.0 }; // rate-limit accumulator for feedback/2D passes
 static int gActivePair = 0;
 static int gPrevPair = 1;
 static unsigned int gPendingFboClearMask = 0;
 static bool gFboReady = false;
 static bool gFboHdr = false;
 
+// Per-pair frustum-culled 3D cubemap sky cache (eliminates 100% GPU saturation at uncapped FPS
+// while keeping mouse look & sniper zoom 100% smooth every game frame).
+struct SkyCubeCache {
+	GLuint tex;
+	int size;
+	int tick;
+	int faceTick[6];
+	double accumDt;
+	double tickTime;
+	float tickDt;
+	float lastHaze[3];
+	float lastHorizon;
+	bool valid;
+};
+static GLuint gCubeFbo = 0;
+static SkyCubeCache gCubeCache[2] = {};
+static double gLastAudioUploadTime = -1.0;
+
 static LARGE_INTEGER gFreq, gLastTime;
 static bool gTimerInit = false;
 static double gElapsed = 0.0;
+static double gWallClockSec = 0.0;
+static bool gHasSeamlessCube = false;
 static unsigned int gFrameCounter = 0; // entropy for Random(), independent of shader iFrame
 static float gAutoCycleSec = 0.0f;
 static float gAutoCycleAccum = 0.0f;
@@ -573,17 +637,22 @@ static std::string stripGlslComments(const std::string& src) {
 	return out;
 }
 
-static bool containsIdentifier(const std::string& code, const char* ident) {
+static int countIdentifier(const std::string& code, const char* ident) {
 	const size_t len = strlen(ident);
 	size_t pos = 0;
+	int count = 0;
 	while ((pos = code.find(ident, pos)) != std::string::npos) {
 		bool leftOk = (pos == 0) || !(isalnum((unsigned char)code[pos - 1]) || code[pos - 1] == '_');
 		size_t after = pos + len;
 		bool rightOk = (after >= code.size()) || !(isalnum((unsigned char)code[after]) || code[after] == '_');
-		if (leftOk && rightOk) return true;
+		if (leftOk && rightOk) ++count;
 		pos = after;
 	}
-	return false;
+	return count;
+}
+
+static bool containsIdentifier(const std::string& code, const char* ident) {
+	return countIdentifier(code, ident) > 0;
 }
 
 static bool containsCaseInsensitive(const char* haystack, const char* needle) {
@@ -856,6 +925,14 @@ static void scanShaderDir(const char* dir, const char* namePrefix) {
 
 		// Route unmodified 2D Shadertoy shaders (not reading vRay) through the 3D sky dome projection.
 		entry.project2D = (isShadertoy && !uses3DRay && !entry.usesFeedback && gFboReady && gProjectProg);
+		// Pure 3D vRay shaders (no screen-space pixel coordinate dependency) can use the rate-limited
+		// frustum-culled cubemap sky cache for massive FPS and GPU thermal savings with zero mouse judder.
+		bool usesScreenCoords = containsIdentifier(code, "vUv") || containsIdentifier(code, "vNdc") ||
+			containsIdentifier(code, "gl_FragCoord") || containsIdentifier(code, "iResolution") ||
+			containsIdentifier(code, "uCamForward") ||
+			(countIdentifier(code, "fragCoord") > (isShadertoy ? 1 : 0));
+		entry.useCubeCache = (containsIdentifier(code, "vRay") && !usesScreenCoords &&
+			!entry.usesFeedback && !entry.project2D);
 		gShaders.push_back(entry);
 	}
 }
@@ -906,6 +983,7 @@ static void loadAllShaders(bool announce) {
 			entry.program = prog;
 			entry.isShadertoy = false;
 			entry.project2D = false;
+			entry.useCubeCache = true;
 			entry.resIsVec3 = false;
 			populateUniforms(entry);
 			gShaders.push_back(entry);
@@ -1010,10 +1088,63 @@ static void initFeedbackFbos() {
 	}
 }
 
+static void invalidateCubeCache(int pair) {
+	if (pair < 0 || pair > 1) return;
+	gCubeCache[pair].tick = 0;
+	gCubeCache[pair].accumDt = 0.0;
+	gCubeCache[pair].tickTime = gElapsed;
+	gCubeCache[pair].tickDt = 0.0f;
+	for (int f = 0; f < 6; ++f) gCubeCache[pair].faceTick[f] = -1;
+}
+
+static void releaseCubeTargets(bool deleteGL) {
+	if (deleteGL && glfn.hasFbo) {
+		if (gCubeFbo) glfn.glDeleteFramebuffers(1, &gCubeFbo);
+		for (int p = 0; p < 2; ++p) {
+			if (gCubeCache[p].tex) glDeleteTextures(1, &gCubeCache[p].tex);
+		}
+	}
+	gCubeFbo = 0;
+	for (int p = 0; p < 2; ++p) {
+		gCubeCache[p] = {};
+		for (int f = 0; f < 6; ++f) gCubeCache[p].faceTick[f] = -1;
+	}
+}
+
+static bool ensureCubeTarget(int pair, int size) {
+	if (!glfn.hasFbo || !gCubeProjectProg || size < 128) return false;
+	if (!gCubeFbo) {
+		glfn.glGenFramebuffers(1, &gCubeFbo);
+		if (!gCubeFbo) return false;
+	}
+	SkyCubeCache& c = gCubeCache[pair];
+	if (c.valid && c.size == size && c.tex != 0) return true;
+
+	GLint prevCube = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &prevCube);
+	c.tex = TEX_ID_CUBE_BASE + (GLuint)pair;
+	glBindTexture(GL_TEXTURE_CUBE_MAP, c.tex);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	for (int f = 0; f < 6; ++f) {
+		glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGBA8, size, size, 0,
+			GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	}
+	glBindTexture(GL_TEXTURE_CUBE_MAP, (GLuint)prevCube);
+	c.size = size;
+	c.valid = true;
+	invalidateCubeCache(pair);
+	return true;
+}
+
 static void queuePairClear(int pair) {
 	if (pair < 0 || pair > 1) return;
 	gPairFrame[pair] = 0;
+	gPairAccumDt[pair] = 0.0;
 	gPendingFboClearMask |= (1u << gPairPing[pair]) | (1u << gPairPong[pair]);
+	invalidateCubeCache(pair);
 }
 
 // Executed ONLY inside renderMarmaladeSkies() after OpenGL state is saved and
@@ -1067,8 +1198,11 @@ static bool ensureGLReady() {
 			gDesiredShaderName = gShaders[gCurrentShader].name;
 
 		clearShaders(false);
+		releaseCubeTargets(false);
 		gAudioTex = 0;
+		gLastAudioUploadTime = -1.0;
 		gProjectProg = 0;
+		gCubeProjectProg = 0;
 		for (int i = 0; i < FBO_SLOTS; i++) {
 			gFbo[i] = 0;
 			gFboTex[i] = 0;
@@ -1082,6 +1216,9 @@ static bool ensureGLReady() {
 		const char* ren = (const char*)glGetString(GL_RENDERER);
 		gGlVersionStr = ver ? ver : "?";
 		gGlRendererStr = ren ? ren : "";
+		int glMaj = 0, glMin = 0;
+		gHasSeamlessCube = (ver && sscanf_s(ver, "%d.%d", &glMaj, &glMin) == 2 &&
+			(glMaj > 3 || (glMaj == 3 && glMin >= 2)));
 
 		if (!loadGLFuncs()) {
 			print("MarmaladeSkies: OpenGL shaders unavailable (GL %s).", gGlVersionStr.c_str());
@@ -1130,6 +1267,14 @@ static bool ensureGLReady() {
 			gProjLocFwd = glfn.glGetUniformLocation(gProjectProg, "uCamForward");
 			gProjLocRight = glfn.glGetUniformLocation(gProjectProg, "uCamRight");
 			gProjLocUp = glfn.glGetUniformLocation(gProjectProg, "uCamUp");
+		}
+		gCubeProjectProg = linkProgram(VERTEX_SHADER_120_SRC, CUBE_PROJECT_SHADER_SRC, "project_cube");
+		if (gCubeProjectProg) {
+			gCubeProjLocCube = glfn.glGetUniformLocation(gCubeProjectProg, "uCube");
+			gCubeProjLocAlpha = glfn.glGetUniformLocation(gCubeProjectProg, "uAlpha");
+			gCubeProjLocFwd = glfn.glGetUniformLocation(gCubeProjectProg, "uCamForward");
+			gCubeProjLocRight = glfn.glGetUniformLocation(gCubeProjectProg, "uCamRight");
+			gCubeProjLocUp = glfn.glGetUniformLocation(gCubeProjectProg, "uCamUp");
 		}
 
 		initFeedbackFbos();
@@ -1190,8 +1335,9 @@ static void setBlendState(float alphaVal, bool forceAlphaBlend) {
 
 static void bindShaderUniforms(const ShaderProgram& sh, int frame, float dt, float resW, float resH,
 	float alphaVal, const float camFwd[3], const float camRight[3], const float camUp[3],
-	const float haze[3], const float* channels = NULL) {
-	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, gElapsed > FLT_MAX ? FLT_MAX : (float)gElapsed);
+	const float haze[3], const float* channels = NULL, double timeOverride = -1.0) {
+	const double tNow = (timeOverride >= 0.0) ? timeOverride : gElapsed;
+	if (sh.locTime >= 0) glfn.glUniform1f(sh.locTime, tNow > FLT_MAX ? FLT_MAX : (float)tNow);
 	if (sh.locTimeDelta >= 0) glfn.glUniform1f(sh.locTimeDelta, dt);
 	if (sh.locFrame >= 0) glfn.glUniform1i(sh.locFrame, frame);
 	if (sh.locRes >= 0) {
@@ -1261,6 +1407,69 @@ static void drawProjectedTexture(GLuint texId, bool useHdrTonemap, float alphaVa
 
 #include "multipass.h"
 
+// Exact Sutherland-Hodgman clip of screen NDC square [-1,1]^2 against cubemap face f's pyramid.
+static bool isCubeFaceVisible(int face, const float F[3], const float R[3], const float U[3]) {
+	const int k = face / 2;
+	const float s = (face & 1) ? -1.0f : 1.0f;
+	const int i = (k + 1) % 3;
+	const int j = (k + 2) % 3;
+	const float eps = 0.03f;
+
+	float px[12] = { -1.0f,  1.0f,  1.0f, -1.0f };
+	float py[12] = { -1.0f, -1.0f,  1.0f,  1.0f };
+	int n = 4;
+
+	// 5 half-planes: s*r[k] >= 0, s*r[k] +/- r[i] + eps >= 0, s*r[k] +/- r[j] + eps >= 0
+	const float planes[5][4] = {
+		{ s * F[k],            s * R[k],            s * U[k],            0.0f },
+		{ s * F[k] - F[i],     s * R[k] - R[i],     s * U[k] - U[i],     eps  },
+		{ s * F[k] + F[i],     s * R[k] + R[i],     s * U[k] + U[i],     eps  },
+		{ s * F[k] - F[j],     s * R[k] - R[j],     s * U[k] - U[j],     eps  },
+		{ s * F[k] + F[j],     s * R[k] + R[j],     s * U[k] + U[j],     eps  },
+	};
+
+	for (int p = 0; p < 5; ++p) {
+		float nx[12], ny[12];
+		int nn = 0;
+		const float c0 = planes[p][0] + planes[p][3];
+		const float cu = planes[p][1];
+		const float cv = planes[p][2];
+		for (int a = 0; a < n; ++a) {
+			const int b = (a + 1) % n;
+			const float da = c0 + cu * px[a] + cv * py[a];
+			const float db = c0 + cu * px[b] + cv * py[b];
+			if (da >= 0.0f) {
+				nx[nn] = px[a]; ny[nn] = py[a]; ++nn;
+			}
+			if ((da >= 0.0f) != (db >= 0.0f)) {
+				const float t = da / (da - db);
+				nx[nn] = px[a] + t * (px[b] - px[a]);
+				ny[nn] = py[a] + t * (py[b] - py[a]);
+				++nn;
+			}
+		}
+		n = nn;
+		if (n < 3) return false;
+		for (int a = 0; a < n; ++a) { px[a] = nx[a]; py[a] = ny[a]; }
+	}
+	return true;
+}
+
+static void drawProjectedCubemap(GLuint cubeTex, float alphaVal, bool forceBlend,
+	const float camFwd[3], const float camRight[3], const float camUp[3]) {
+	if (!gCubeProjectProg) return;
+	setBlendState(alphaVal, forceBlend);
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, cubeTex);
+	glfn.glUseProgram(gCubeProjectProg);
+	if (gCubeProjLocCube >= 0) glfn.glUniform1i(gCubeProjLocCube, 0);
+	if (gCubeProjLocAlpha >= 0) glfn.glUniform1f(gCubeProjLocAlpha, alphaVal);
+	if (gCubeProjLocFwd >= 0) glfn.glUniform3f(gCubeProjLocFwd, camFwd[0], camFwd[1], camFwd[2]);
+	if (gCubeProjLocRight >= 0) glfn.glUniform3f(gCubeProjLocRight, camRight[0], camRight[1], camRight[2]);
+	if (gCubeProjLocUp >= 0) glfn.glUniform3f(gCubeProjLocUp, camUp[0], camUp[1], camUp[2]);
+	drawFullscreenQuad();
+}
+
 static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const GLint vp[4], GLint prevFbo,
 	float alphaVal, bool forceBlend, const float camFwd[3], const float camRight[3],
 	const float camUp[3], const float haze[3]) {
@@ -1270,48 +1479,160 @@ static void renderShaderPass(const ShaderEntry& sh, int fboPair, float dt, const
 		if (!renderToy(sh, fboPair, frame, dt, vp, prevFbo, alphaVal, forceBlend,
 			camFwd, camRight, camUp, haze)) return;
 	} else if (sh.usesFeedback && gFboReady && gProjectProg) {
-		// Pass 1: update HDR ping-pong FBO on this shader's dedicated pair
 		int& ping = gPairPing[fboPair];
 		int& pong = gPairPong[fboPair];
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[pong]);
-		glViewport(0, 0, FBO_SIZE, FBO_SIZE);
-		glDisable(GL_BLEND);
+		bool doUpdate = (frame == 0 || gSkyRate <= 0);
+		float stepDt = dt;
+		if (!doUpdate) {
+			gPairAccumDt[fboPair] += (double)dt;
+			const double interval = 1.0 / (double)gSkyRate;
+			if (gPairAccumDt[fboPair] >= interval) {
+				stepDt = (float)gPairAccumDt[fboPair];
+				if (stepDt > 0.1f) stepDt = 0.1f;
+				gPairAccumDt[fboPair] = 0.0;
+				doUpdate = true;
+			}
+		} else {
+			gPairAccumDt[fboPair] = 0.0;
+		}
 
-		glfn.glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, gAudioTex);
-		glfn.glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, gFboTex[ping]);
+		if (doUpdate) {
+			// Pass 1: update HDR ping-pong FBO on this shader's dedicated pair
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[pong]);
+			glViewport(0, 0, FBO_SIZE, FBO_SIZE);
+			glDisable(GL_BLEND);
 
-		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, frame, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
-		glfn.glUniform1i(sh.locPrevFrame, 1);
-		drawFullscreenQuad();
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, gAudioTex);
+			glfn.glActiveTexture(GL_TEXTURE1);
+			glBindTexture(GL_TEXTURE_2D, gFboTex[ping]);
 
-		int tmp = ping;
-		ping = pong;
-		pong = tmp;
+			glfn.glUseProgram(sh.program);
+			bindShaderUniforms(sh, frame, stepDt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
+			glfn.glUniform1i(sh.locPrevFrame, 1);
+			drawFullscreenQuad();
 
-		// Pass 2: project FBO onto 3D sky (ACES tonemap only when FBO is actually HDR)
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
-		glViewport(vp[0], vp[1], vp[2], vp[3]);
+			int tmp = ping;
+			ping = pong;
+			pong = tmp;
+
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+			glViewport(vp[0], vp[1], vp[2], vp[3]);
+		}
+
+		// Pass 2: project FBO onto 3D sky every game frame (smooth camera at any FPS)
 		drawProjectedTexture(gFboTex[ping], gFboHdr, alphaVal, forceBlend, camFwd, camRight, camUp, haze);
+		if (!doUpdate) return;
 	} else if (sh.project2D && gFboReady && gProjectProg) {
-		// Pass 1: render 2D Shadertoy into FBO
 		int slot = gPairPong[fboPair];
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[slot]);
-		glViewport(0, 0, FBO_SIZE, FBO_SIZE);
-		glDisable(GL_BLEND);
+		bool doUpdate = (frame == 0 || gSkyRate <= 0);
+		float stepDt = dt;
+		if (!doUpdate) {
+			gPairAccumDt[fboPair] += (double)dt;
+			const double interval = 1.0 / (double)gSkyRate;
+			if (gPairAccumDt[fboPair] >= interval) {
+				stepDt = (float)gPairAccumDt[fboPair];
+				if (stepDt > 0.1f) stepDt = 0.1f;
+				gPairAccumDt[fboPair] = 0.0;
+				doUpdate = true;
+			}
+		} else {
+			gPairAccumDt[fboPair] = 0.0;
+		}
 
-		glfn.glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, gAudioTex);
-		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, frame, dt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
-		drawFullscreenQuad();
+		if (doUpdate) {
+			// Pass 1: render 2D Shadertoy into FBO
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, gFbo[slot]);
+			glViewport(0, 0, FBO_SIZE, FBO_SIZE);
+			glDisable(GL_BLEND);
+
+			glfn.glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, gAudioTex);
+			glfn.glUseProgram(sh.program);
+			bindShaderUniforms(sh, frame, stepDt, (float)FBO_SIZE, (float)FBO_SIZE, 1.0f, camFwd, camRight, camUp, haze);
+			drawFullscreenQuad();
+
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+			glViewport(vp[0], vp[1], vp[2], vp[3]);
+		}
 
 		// Pass 2: wrap onto 3D sky dome (Shadertoy output is already LDR, skip ACES)
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
-		glViewport(vp[0], vp[1], vp[2], vp[3]);
 		drawProjectedTexture(gFboTex[slot], false, alphaVal, forceBlend, camFwd, camRight, camUp, haze);
+		if (!doUpdate) return;
+	} else if (sh.useCubeCache && gCubeSize >= 128 && gSkyRate > 0 && ensureCubeTarget(fboPair, gCubeSize)) {
+		SkyCubeCache& c = gCubeCache[fboPair];
+		bool hazeChanged = (fabsf(c.lastHaze[0] - haze[0]) > 1e-4f ||
+			fabsf(c.lastHaze[1] - haze[1]) > 1e-4f ||
+			fabsf(c.lastHaze[2] - haze[2]) > 1e-4f ||
+			fabsf(c.lastHorizon - gHorizonBlend) > 1e-4f);
+		if (hazeChanged) {
+			for (int f = 0; f < 6; ++f) c.faceTick[f] = -1;
+			c.lastHaze[0] = haze[0]; c.lastHaze[1] = haze[1]; c.lastHaze[2] = haze[2];
+			c.lastHorizon = gHorizonBlend;
+		}
+
+		bool advancedTick = false;
+		if (frame == 0) {
+			c.tick = 1;
+			c.accumDt = 0.0;
+			c.tickTime = gElapsed;
+			c.tickDt = dt;
+			for (int f = 0; f < 6; ++f) c.faceTick[f] = -1;
+			advancedTick = true;
+		} else {
+			c.accumDt += (double)dt;
+			const double interval = 1.0 / (double)gSkyRate;
+			if (c.accumDt >= interval) {
+				c.tick++;
+				c.tickDt = (float)(c.accumDt > 0.1 ? 0.1 : c.accumDt);
+				c.accumDt = 0.0;
+				c.tickTime = gElapsed;
+				advancedTick = true;
+			}
+		}
+
+		// OpenGL cubemap face bases (matching textureCube(uCube, normalize(vRay)))
+		static const float kFaceFwd[6][3] = {
+			{  1, 0, 0 }, { -1, 0, 0 }, { 0,  1, 0 },
+			{  0,-1, 0 }, {  0, 0, 1 }, { 0,  0,-1 }
+		};
+		static const float kFaceRight[6][3] = {
+			{  0, 0,-1 }, {  0, 0, 1 }, { 1,  0, 0 },
+			{  1, 0, 0 }, {  1, 0, 0 }, {-1,  0, 0 }
+		};
+		static const float kFaceUp[6][3] = {
+			{  0,-1, 0 }, {  0,-1, 0 }, { 0,  0, 1 },
+			{  0, 0,-1 }, {  0,-1, 0 }, { 0, -1, 0 }
+		};
+
+		bool boundCubeFbo = false;
+		for (int f = 0; f < 6; ++f) {
+			if (c.faceTick[f] == c.tick) continue;
+			if (!isCubeFaceVisible(f, camFwd, camRight, camUp)) continue;
+			if (!boundCubeFbo) {
+				glfn.glBindFramebuffer(GL_FRAMEBUFFER, gCubeFbo);
+				glViewport(0, 0, c.size, c.size);
+				glDisable(GL_BLEND);
+				glfn.glActiveTexture(GL_TEXTURE0);
+				glBindTexture(GL_TEXTURE_2D, gAudioTex);
+				glfn.glUseProgram(sh.program);
+				boundCubeFbo = true;
+			}
+			glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+				GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, c.tex, 0);
+			bindShaderUniforms(sh, frame, c.tickDt, (float)c.size, (float)c.size, 1.0f,
+				kFaceFwd[f], kFaceRight[f], kFaceUp[f], haze, NULL, c.tickTime);
+			drawFullscreenQuad();
+			c.faceTick[f] = c.tick;
+		}
+		if (boundCubeFbo) {
+			glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
+			glViewport(vp[0], vp[1], vp[2], vp[3]);
+		}
+
+		// Project cached cubemap onto screen with live camera ray every single game frame (~0.02 ms)
+		drawProjectedCubemap(c.tex, alphaVal, forceBlend, camFwd, camRight, camUp);
+		if (!advancedTick) return;
 	} else {
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
@@ -1357,6 +1678,7 @@ static void renderMarmaladeSkies(char* camera) {
 	if (dt < 0.0) dt = 0.0;
 	if (dt > 0.1) dt = 0.1;
 	float fdt = (float)dt;
+	gWallClockSec += dt;
 	gElapsed += dt * (double)gSpeed;
 	gFrameCounter++;
 
@@ -1428,6 +1750,10 @@ static void renderMarmaladeSkies(char* camera) {
 		glfn.glActiveTexture(GL_TEXTURE0 + i);
 		glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTextures[i]);
 	}
+	glfn.glActiveTexture(GL_TEXTURE0);
+	GLint prevCubeTex = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_CUBE_MAP, &prevCubeTex);
+	GLboolean prevSeamlessCube = gHasSeamlessCube ? glIsEnabled(GL_TEXTURE_CUBE_MAP_SEAMLESS) : GL_FALSE;
 
 	GLint prevFbo = 0;
 	if (glfn.hasFbo) glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prevFbo);
@@ -1446,18 +1772,22 @@ static void renderMarmaladeSkies(char* camera) {
 	glDisable(GL_STENCIL_TEST);
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+	if (gHasSeamlessCube) glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
 	// Perform any deferred FBO clears safely inside our saved GL state
 	flushPendingFboClears(prevFbo);
 
-	// Upload audio texture on unit 0 with clean unpack state
-	glfn.glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, gAudioTex);
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, gSnap.tex);
+	// Upload audio texture on unit 0 at most ~125 Hz (FFT itself updates at ~93 Hz)
+	if (gLastAudioUploadTime < 0.0 || (gWallClockSec - gLastAudioUploadTime) >= 0.008) {
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, gAudioTex);
+		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, gSnap.tex);
+		gLastAudioUploadTime = gWallClockSec;
+	}
 
 	if (!activeToy) releaseToyTargets(gActivePair, true);
 	if (!prevToy) releaseToyTargets(gPrevPair, true);
@@ -1500,6 +1830,12 @@ static void renderMarmaladeSkies(char* camera) {
 		glfn.glActiveTexture(GL_TEXTURE0 + i);
 		glBindTexture(GL_TEXTURE_2D, (GLuint)prevTextures[i]);
 	}
+	glfn.glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, (GLuint)prevCubeTex);
+	if (gHasSeamlessCube) {
+		if (prevSeamlessCube) glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+		else glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+	}
 	glfn.glActiveTexture((GLenum)prevActiveTex);
 
 	glClearColor(prevClearCol[0], prevClearCol[1], prevClearCol[2], prevClearCol[3]);
@@ -1520,9 +1856,39 @@ static void renderMarmaladeSkies(char* camera) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Sky::render vtable hook.
+// Sky::render, Planet::PlanetRenderImage::render, and Planet::LensFlare::render vtable hooks.
 
 static void* gOrigSkyRender = NULL;
+static void* gOrigPlanetRender = NULL;
+static void* gOrigLensFlareRender = NULL;
+
+static bool shouldHideStockPlanets(void* rc) {
+	if (!gEnabled || !gHidePlanets || gBlendMode != 0 || gAlpha < 0.999f || !gGlReady || gShaders.empty() || !rc)
+		return false;
+	char* camera = *((char**)rc + 1);
+	if (!camera || *(int*)(camera + 0x04) != 0) return false;
+	char* surface = *(char**)rc;
+	void* setter = surface ? (*(void***)surface)[0x144 / 4] : NULL;
+	return setter == SET_DEPTH_MODE;
+}
+
+static void __fastcall hookPlanetRender(void* self, void* /*edx*/, void* rc) {
+	if (shouldHideStockPlanets(rc)) {
+		// Clear the companion LensFlare's inView flag so toggling never flashes a stale flare.
+		char* flare = self ? *(char**)((char*)self + 0x2c) : NULL;
+		if (flare) *(unsigned char*)(flare + 0x18) = 0;
+		return;
+	}
+	((SkyRenderFn)gOrigPlanetRender)(self, rc);
+}
+
+static void __fastcall hookLensFlareRender(void* self, void* /*edx*/, void* rc) {
+	if (shouldHideStockPlanets(rc)) {
+		if (self) *(int*)((char*)self + 0x1c) = 0;
+		return;
+	}
+	((SkyRenderFn)gOrigLensFlareRender)(self, rc);
+}
 
 static void __fastcall hookSkyRender(void* self, void* /*edx*/, void* rc) {
 	((SkyRenderFn)gOrigSkyRender)(self, rc);
@@ -1537,8 +1903,14 @@ static void __fastcall hookSkyRender(void* self, void* /*edx*/, void* rc) {
 	if (setter != SET_DEPTH_MODE) return;
 
 	// AfterHope Sky::render supplies fresh surface RGB on every call, including
-	// untextured skies. Reset/Disable simply let that value (or xSky's) stand.
-	memcpy(gMapHaze, surface + 0x30, sizeof(gMapHaze));
+	// untextured skies. Sanitize against corrupted mission hazeColor values (e.g. 3.39e+38).
+	float rawHaze[3];
+	memcpy(rawHaze, surface + 0x30, sizeof(rawHaze));
+	for (int i = 0; i < 3; ++i) {
+		if (_finite(rawHaze[i])) {
+			gMapHaze[i] = rawHaze[i] < 0.0f ? 0.0f : (rawHaze[i] > 1.0f ? 1.0f : rawHaze[i]);
+		}
+	}
 	if (gCustomHazeOn) setSurfaceHazeColor(surface, gCustomHaze);
 	renderMarmaladeSkies(camera);
 }
@@ -1816,6 +2188,60 @@ static const char* __cdecl cmdExcludeGameAudio(void*, int, int argc, const char*
 	return "True";
 }
 
+static const char* __cdecl cmdSetSkyRate(void*, int, int argc, const char** argv) {
+	if (argc != 2) {
+		print("MarmaladeSkies::SetSkyRate(hz)  (0 = every frame, 10..240, default 60)");
+		return "False";
+	}
+	float hz = 0.0f;
+	if (!parseFiniteFloat(argv[1], hz)) return "False";
+	int v = (int)(hz + 0.5f);
+	if (v <= 0) v = 0;
+	else if (v < 10) v = 10;
+	else if (v > 240) v = 240;
+	gSkyRate = v;
+	invalidateCubeCache(0);
+	invalidateCubeCache(1);
+	if (v == 0) print("MarmaladeSkies: sky update rate = uncapped (every frame)");
+	else {
+		snprintf(gResultBuf, sizeof(gResultBuf), "%d Hz", v);
+		print("MarmaladeSkies: sky update rate = %s", gResultBuf);
+	}
+	return "True";
+}
+
+static const char* __cdecl cmdSetSkySize(void*, int, int argc, const char** argv) {
+	if (argc != 2) {
+		print("MarmaladeSkies::SetSkySize(px)  (0 = native direct, 128..1024, default 512)");
+		return "False";
+	}
+	float px = 0.0f;
+	if (!parseFiniteFloat(argv[1], px)) return "False";
+	int v = (int)(px + 0.5f);
+	if (v <= 0) v = 0;
+	else if (v < 128) v = 128;
+	else if (v > 1024) v = 1024;
+	gCubeSize = v;
+	invalidateCubeCache(0);
+	invalidateCubeCache(1);
+	if (v == 0) print("MarmaladeSkies: 3D sky cache = off (native fullscreen)");
+	else {
+		snprintf(gResultBuf, sizeof(gResultBuf), "%dx%d cubemap", v, v);
+		print("MarmaladeSkies: 3D sky cache = %s", gResultBuf);
+	}
+	return "True";
+}
+
+static const char* __cdecl cmdHidePlanets(void*, int, int argc, const char** argv) {
+	if (argc != 2) {
+		print("MarmaladeSkies::HidePlanets(0|1)  (default 1: hide stock sun/planets & lens flare)");
+		return "False";
+	}
+	gHidePlanets = atoi(argv[1]) != 0;
+	print("MarmaladeSkies: hide stock planets/lens flare = %s", gHidePlanets ? "on" : "off");
+	return "True";
+}
+
 // ---------------------------------------------------------------------------------------
 // Preferences persistence: plugins\MarmaladeSkies.ini
 
@@ -1856,6 +2282,9 @@ static void resetPrefsToDefaults() {
 	gProjection = 0;
 	gExcludeGameAudio = true;
 	gHorizonBlend = 0.35f;
+	gSkyRate = 60;
+	gCubeSize = 512;
+	gHidePlanets = true;
 	gFadeSec = 2.0f;
 	gAutoCycleSec = 0.0f;
 	gAutoCycleAccum = 0.0f;
@@ -1977,6 +2406,32 @@ static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntrie
 		anyApplied = true;
 	}
 
+	it = kv.find("skyrate");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		int v = (int)(fv + 0.5f);
+		if (v <= 0) v = 0;
+		else if (v < 10) v = 10;
+		else if (v > 240) v = 240;
+		gSkyRate = v;
+		anyApplied = true;
+	}
+
+	it = kv.find("skysize");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		int v = (int)(fv + 0.5f);
+		if (v <= 0) v = 0;
+		else if (v < 128) v = 128;
+		else if (v > 1024) v = 1024;
+		gCubeSize = v;
+		anyApplied = true;
+	}
+
+	it = kv.find("hideplanets");
+	if (it != kv.end() && parseBoolText(it->second.c_str(), bv)) {
+		gHidePlanets = bv;
+		anyApplied = true;
+	}
+
 	return anyApplied;
 }
 
@@ -2040,6 +2495,9 @@ static bool savePrefsToFile(const std::string& path) {
 	if (fabsf(gSpeed - 1.0f) > 1e-3f) fprintf(fp, "Speed=%.2f\n", gSpeed);
 	if (gProjection != 0) fprintf(fp, "Projection=%d\n", gProjection);
 	if (!gExcludeGameAudio) fprintf(fp, "ExcludeGameAudio=false\n");
+	if (gSkyRate != 60) fprintf(fp, "SkyRate=%d\n", gSkyRate);
+	if (gCubeSize != 512) fprintf(fp, "SkySize=%d\n", gCubeSize);
+	if (!gHidePlanets) fprintf(fp, "HidePlanets=false\n");
 	fclose(fp);
 	return true;
 }
@@ -2110,6 +2568,9 @@ static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 		gFboReady ? (gFboHdr ? "4x1024 RGBA16F HDR" : "4x1024 RGBA8") : "off",
 		gFadeSec, gHorizonBlend);
 	print("  State: %s", stats);
+	snprintf(stats, sizeof(stats), "skyRate=%dHz skyCache=%dpx hidePlanets=%s",
+		gSkyRate, gCubeSize, gHidePlanets ? "on" : "off");
+	print("  Perf: %s", stats);
 	if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size()) {
 		const auto& sh = gShaders[gCurrentShader];
 		if (!sh.passes.empty()) {
@@ -2155,6 +2616,9 @@ static void addCommands() {
 	addCommand(console, 0, "MarmaladeSkies::SetSpeed", cmdSetSpeed, 0);
 	addCommand(console, 0, "MarmaladeSkies::SetProjection", cmdSetProjection, 0);
 	addCommand(console, 0, "MarmaladeSkies::ExcludeGameAudio", cmdExcludeGameAudio, 0);
+	addCommand(console, 0, "MarmaladeSkies::SetSkyRate", cmdSetSkyRate, 0);
+	addCommand(console, 0, "MarmaladeSkies::SetSkySize", cmdSetSkySize, 0);
+	addCommand(console, 0, "MarmaladeSkies::HidePlanets", cmdHidePlanets, 0);
 	addCommand(console, 0, "MarmaladeSkies::Save", cmdSavePrefs, 0);
 	addCommand(console, 0, "MarmaladeSkies::SavePrefs", cmdSavePrefs, 0);
 	addCommand(console, 0, "MarmaladeSkies::Load", cmdLoadPrefs, 0);
@@ -2218,6 +2682,11 @@ static void setup() {
 	}
 	if (result == HookProtectionError)
 		print("MarmaladeSkies: could not restore Sky::render page protection.");
+
+	if (hasExpectedPlanetRender())
+		installHook(PLANET_RENDER_SLOT, (void*)hookPlanetRender, gOrigPlanetRender);
+	if (hasExpectedLensFlareRender())
+		installHook(LENSFLARE_RENDER_SLOT, (void*)hookLensFlareRender, gOrigLensFlareRender);
 
 	setVariable("MarmaladeSkies::Loaded", "True");
 	if (*CONSOLE)

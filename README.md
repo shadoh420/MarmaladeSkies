@@ -46,6 +46,9 @@ Six older shaders are in `plugins\MarmaladeSkies\legacy\`. The plugin loads them
 | `MarmaladeSkies::SetGain(f);` / `SetSpeed(f);` | Set audio gain or nonnegative animation speed (default `1.0`). |
 | `MarmaladeSkies::SetProjection(0\|1\|2);` | For feedback and 2D Shadertoy shaders: `0` = 3D dome, `1` = 3D cube, `2` = screen. |
 | `MarmaladeSkies::ExcludeGameAudio(0\|1);` | Exclude `Tribes.exe` audio (`1` = on, default). |
+| `MarmaladeSkies::SetSkyRate(hz);` | Cap sky shader update rate in Hz (`60` default, `10..240`, `0` = every frame). Camera look stays full game FPS. |
+| `MarmaladeSkies::SetSkySize(px);` | 3D cubemap sky cache face size (`512` default, `128..1024`, `0` = direct fullscreen). |
+| `MarmaladeSkies::HidePlanets(0\|1);` | Hide stock Tribes planets and lens flares over opaque custom skies (`1` = on, default). |
 | `MarmaladeSkies::Save();` / `SavePrefs();` | Save active shader and settings to `plugins\MarmaladeSkies.ini`. |
 | `MarmaladeSkies::Load();` / `LoadPrefs();` | Reload `plugins\MarmaladeSkies.ini` live. |
 | `MarmaladeSkies::ResetPrefs();` | Reset runtime settings to built-in defaults. |
@@ -79,7 +82,7 @@ The plugin supports standard GLSL (`void main()`) and Shadertoy (`void mainImage
 
 Each shader starts at `iFrame == 0` when selected or reloaded, and after context recreation. During a crossfade the outgoing shader keeps advancing on its own frame count.
 
-### Multipass Shadertoy folders (development build)
+### Multipass Shadertoy folders
 
 Each multipass sky lives in its own folder under `plugins\MarmaladeSkies\`. Use a unique folder name like `MySky`. Save each Shadertoy tab as plain text with its original name and a `.txt` extension. Include `Image.txt`, at least one of `Buffer A.txt` through `Buffer D.txt`, and `Common.txt` if the shader uses shared code.
 
