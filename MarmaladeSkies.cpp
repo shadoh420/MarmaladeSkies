@@ -36,9 +36,8 @@
 //  MarmaladeSkies::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  MarmaladeSkies::Info()
 //
-// Preferences & autoexec.cs:
-//  - Loads plugins\MarmaladeSkies.ini first, then overlays any $pref::MarmaladeSkies::*
-//    variables set in config\autoexec.cs or config\ClientPrefs.cs.
+// Preferences:
+//  - Auto-loads plugins\MarmaladeSkies.ini on startup; run MarmaladeSkies::Save() to save.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -75,7 +74,6 @@ static void* const SET_HAZE_COLOR = (void*)0x004207c0;    // GFXSurface::setHaze
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
-typedef const char*(__stdcall* GetVariableFn)(const char* name);
 typedef const char*(__cdecl* CommandFn)(void* console, int id, int argc, const char** argv);
 typedef void(__thiscall* AddCommandFn)(void* console, int id, const char* name, CommandFn fn, int priv);
 typedef void(__thiscall* SkyRenderFn)(void* self, void* rc);
@@ -83,7 +81,6 @@ typedef void(__thiscall* SetHazeColorFn)(void* surface, const float* rgb);
 
 static const PrintFn consolePrintf = (PrintFn)0x00403a10;
 static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
-static const GetVariableFn getVariable = (GetVariableFn)0x00403400;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
@@ -92,11 +89,9 @@ static HMODULE gDllModule = NULL;
 static bool isSupportedTribesExe() {
 	static const BYTE expectedSky[10] = { 0x83, 0xec, 0x1c, 0x56, 0x8b, 0xf1, 0x80, 0x7e, 0x40, 0x00 };
 	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
-	static const BYTE expectedGetVar[7] = { 0x8b, 0x4c, 0x24, 0x04, 0x80, 0x39, 0x24 };
 	if ((DWORD)GetModuleHandleA(NULL) != 0x400000) return false;
 	if (memcmp(SKY_RENDER_ORIG, expectedSky, sizeof(expectedSky)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
-	if (memcmp((const void*)getVariable, expectedGetVar, sizeof(expectedGetVar)) != 0) return false;
 	return true;
 }
 
@@ -1822,8 +1817,7 @@ static const char* __cdecl cmdExcludeGameAudio(void*, int, int argc, const char*
 }
 
 // ---------------------------------------------------------------------------------------
-// Preferences persistence: plugins\MarmaladeSkies.ini + $pref::MarmaladeSkies::* overrides
-// (so settings work both via MarmaladeSkies::Save() and via config\autoexec.cs / ClientPrefs.cs).
+// Preferences persistence: plugins\MarmaladeSkies.ini
 
 static std::string trimPrefText(const std::string& s) {
 	size_t a = 0;
@@ -2028,8 +2022,6 @@ static bool savePrefsToFile(const std::string& path) {
 	if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
 		activeShader = gShaders[gCurrentShader].name;
 	fprintf(fp, "# MarmaladeSkies %s settings (written by MarmaladeSkies::Save())\n", VERSION);
-	fprintf(fp, "# You can also override any key in config\\autoexec.cs via $pref::MarmaladeSkies::<Key> = ...;\n");
-	fprintf(fp, "# Example: $pref::MarmaladeSkies::Shader = \"02_milkdrop_fluid_warp\";\n");
 	fprintf(fp, "[Settings]\n");
 	fprintf(fp, "Enabled=%s\n", gEnabled ? "true" : "false");
 	if (!activeShader.empty()) fprintf(fp, "Shader=%s\n", activeShader.c_str());
@@ -2052,32 +2044,10 @@ static bool savePrefsToFile(const std::string& path) {
 	return true;
 }
 
-#ifndef MARMALADE_TEST
-static bool loadPrefsFromConsoleVars() {
-	if (!*CONSOLE) return false;
-	static const char* kKeys[] = {
-		"Enabled", "Shader", "AutoCycle", "Fade", "Alpha",
-		"Blend", "HorizonBlend", "Haze", "Gain", "Speed",
-		"Projection", "ExcludeGameAudio"
-	};
-	std::map<std::string, std::string> vars;
-	for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
-		std::string fullName = std::string("$pref::MarmaladeSkies::") + kKeys[i];
-		const char* val = getVariable(fullName.c_str());
-		if (val && val[0]) vars[kKeys[i]] = val;
-	}
-	return applyPrefEntries(vars);
-}
-#endif
-
 static void loadAllPrefs(bool announce) {
 	resetPrefsToDefaults();
 	const std::string path = getPrefsPath();
 	bool fromIni = loadPrefsFromFile(path);
-	bool fromVars = false;
-#ifndef MARMALADE_TEST
-	fromVars = loadPrefsFromConsoleVars();
-#endif
 	setConsoleVarSafe("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
 	gAudio.setExcludeGameAudio(gExcludeGameAudio);
 	if (gGlReady) {
@@ -2089,13 +2059,12 @@ static void loadAllPrefs(bool announce) {
 		if (idx >= 0 && idx != gCurrentShader) switchToShader(idx);
 	}
 	if (announce) {
-		const char* src = (fromIni && fromVars) ? "ini + $pref::MarmaladeSkies::*" :
-			(fromVars ? "$pref::MarmaladeSkies::*" : (fromIni ? "MarmaladeSkies.ini" : "defaults"));
 		std::string shName = !gDesiredShaderName.empty() ? gDesiredShaderName :
 			(gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size() ? gShaders[gCurrentShader].name : "(default)");
 		char buf[192];
-		snprintf(buf, sizeof(buf), "enabled=%s, shader=%s (from %s)",
-			gEnabled ? "on" : "off", shName.c_str(), src);
+		snprintf(buf, sizeof(buf), "enabled=%s, shader=%s (%s)",
+			gEnabled ? "on" : "off", shName.c_str(),
+			fromIni ? "MarmaladeSkies.ini" : "defaults");
 		print("MarmaladeSkies: loaded prefs: %s", buf);
 	}
 }

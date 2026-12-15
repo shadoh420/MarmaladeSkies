@@ -485,7 +485,7 @@ int main(int argc, char** argv) {
 	if (argc > 1 || GetFileAttributesA("tests\\toy\\channels.txt") != INVALID_FILE_ATTRIBUTES)
 		checkToy(camera, argc > 1 ? argv[1] : NULL, argc > 2 && !strcmp(argv[2], "bake"));
 
-	// Verify MarmaladeSkies.ini + $pref::MarmaladeSkies::* persistence & shader query matching
+	// Verify MarmaladeSkies.ini persistence & shader query matching
 	{
 		resetPrefsToDefaults();
 		require(gEnabled && fabsf(gHorizonBlend - 0.35f) < 1e-3f, "default prefs are enabled with horizon 0.35");
@@ -509,14 +509,14 @@ int main(int argc, char** argv) {
 			fabsf(gAutoCycleSec - 45.0f) < 1e-3f && fabsf(gSpeed - 1.4f) < 1e-3f && gCustomHazeOn,
 			"MarmaladeSkies ini round-trip mismatch");
 
-		std::map<std::string, std::string> autoexecVars;
-		autoexecVars["Shader"] = "starnest";
-		autoexecVars["Haze"] = "map";
-		autoexecVars["Projection"] = "cube";
-		require(applyPrefEntries(autoexecVars), "applyPrefEntries failed");
+		std::map<std::string, std::string> nextEntries;
+		nextEntries["Shader"] = "starnest";
+		nextEntries["Haze"] = "map";
+		nextEntries["Projection"] = "cube";
+		require(applyPrefEntries(nextEntries), "applyPrefEntries failed");
 		require(gDesiredShaderName == "starnest" && !gCustomHazeOn && gProjection == 1 &&
 			findShaderIndex(gDesiredShaderName.c_str()) >= 0,
-			"autoexec $pref::MarmaladeSkies::* override mismatch");
+			"MarmaladeSkies ini shader/haze/projection apply mismatch");
 
 		DeleteFileA(iniPath.c_str());
 		resetPrefsToDefaults();
