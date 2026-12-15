@@ -46,7 +46,26 @@ Six older shaders are in `plugins\MarmaladeSkies\legacy\`. The plugin loads them
 | `MarmaladeSkies::SetGain(f);` / `SetSpeed(f);` | Set audio gain or nonnegative animation speed (default `1.0`). |
 | `MarmaladeSkies::SetProjection(0\|1\|2);` | For feedback and 2D Shadertoy shaders: `0` = 3D dome, `1` = 3D cube, `2` = screen. |
 | `MarmaladeSkies::ExcludeGameAudio(0\|1);` | Exclude `Tribes.exe` audio (`1` = on, default). |
+| `MarmaladeSkies::Save();` / `SavePrefs();` | Save active shader and settings to `plugins\MarmaladeSkies.ini`. |
+| `MarmaladeSkies::Load();` / `LoadPrefs();` | Reload `plugins\MarmaladeSkies.ini` + `$pref::MarmaladeSkies::*` overrides live. |
+| `MarmaladeSkies::ResetPrefs();` | Reset runtime settings to built-in defaults. |
 | `MarmaladeSkies::Info();` | Show OpenGL version, FBO format, audio status, and current shader. |
+
+## Saving preferences & `config\autoexec.cs`
+
+On startup, `MarmaladeSkies` loads `plugins\MarmaladeSkies.ini` (if present) and then overlays any `$pref::MarmaladeSkies::*` variables set in `config\ClientPrefs.cs` or `config\autoexec.cs`:
+
+1. **In-game save:** Pick a shader and settings, then run `MarmaladeSkies::Save();` to persist them to `plugins\MarmaladeSkies.ini`.
+2. **`config\autoexec.cs`:** Pin preferences using standard Tribes `$pref::` variables:
+   ```cs
+   $pref::MarmaladeSkies::Enabled = true;
+   $pref::MarmaladeSkies::Shader = "02_milkdrop_fluid_warp"; // name, substring, or 1-based index
+   $pref::MarmaladeSkies::AutoCycle = 0;
+   $pref::MarmaladeSkies::Fade = 2.0;
+   $pref::MarmaladeSkies::HorizonBlend = 0.35;
+   // Optional overrides: Alpha, Blend (0|1), Haze ("r g b" or "map"), Gain, Speed, Projection (0|1|2), ExcludeGameAudio
+   ```
+   After editing `autoexec.cs` in-game, apply live with `exec("autoexec"); MarmaladeSkies::Load();`.
 
 ## Custom shaders
 

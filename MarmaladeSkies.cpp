@@ -33,7 +33,12 @@
 //  MarmaladeSkies::SetGain(float) / MarmaladeSkies::SetSpeed(float)
 //  MarmaladeSkies::SetProjection(0=dome|1=cube|2=screen)
 //  MarmaladeSkies::ExcludeGameAudio(0|1)
+//  MarmaladeSkies::Save() / SavePrefs() / Load() / LoadPrefs() / ResetPrefs()
 //  MarmaladeSkies::Info()
+//
+// Preferences & autoexec.cs:
+//  - Loads plugins\MarmaladeSkies.ini first, then overlays any $pref::MarmaladeSkies::*
+//    variables set in config\autoexec.cs or config\ClientPrefs.cs.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -47,6 +52,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -69,6 +75,7 @@ static void* const SET_HAZE_COLOR = (void*)0x004207c0;    // GFXSurface::setHaze
 
 typedef void(__cdecl* PrintFn)(void* console, int level, const char* format, ...);
 typedef void(__stdcall* SetVariableFn)(const char* name, const char* value);
+typedef const char*(__stdcall* GetVariableFn)(const char* name);
 typedef const char*(__cdecl* CommandFn)(void* console, int id, int argc, const char** argv);
 typedef void(__thiscall* AddCommandFn)(void* console, int id, const char* name, CommandFn fn, int priv);
 typedef void(__thiscall* SkyRenderFn)(void* self, void* rc);
@@ -76,6 +83,7 @@ typedef void(__thiscall* SetHazeColorFn)(void* surface, const float* rgb);
 
 static const PrintFn consolePrintf = (PrintFn)0x00403a10;
 static const SetVariableFn setVariable = (SetVariableFn)0x00403310;
+static const GetVariableFn getVariable = (GetVariableFn)0x00403400;
 static const AddCommandFn addCommand = (AddCommandFn)0x00403600;
 static const SetHazeColorFn setSurfaceHazeColor = (SetHazeColorFn)SET_HAZE_COLOR;
 
@@ -84,9 +92,11 @@ static HMODULE gDllModule = NULL;
 static bool isSupportedTribesExe() {
 	static const BYTE expectedSky[10] = { 0x83, 0xec, 0x1c, 0x56, 0x8b, 0xf1, 0x80, 0x7e, 0x40, 0x00 };
 	static const BYTE expectedDepth[4] = { 0x8b, 0x44, 0x24, 0x04 };
+	static const BYTE expectedGetVar[7] = { 0x8b, 0x4c, 0x24, 0x04, 0x80, 0x39, 0x24 };
 	if ((DWORD)GetModuleHandleA(NULL) != 0x400000) return false;
 	if (memcmp(SKY_RENDER_ORIG, expectedSky, sizeof(expectedSky)) != 0) return false;
 	if (memcmp(SET_DEPTH_MODE, expectedDepth, sizeof(expectedDepth)) != 0) return false;
+	if (memcmp((const void*)getVariable, expectedGetVar, sizeof(expectedGetVar)) != 0) return false;
 	return true;
 }
 
@@ -855,6 +865,28 @@ static void scanShaderDir(const char* dir, const char* namePrefix) {
 	}
 }
 
+static int findShaderIndex(const char* query) {
+	if (!query || !query[0] || gShaders.empty()) return -1;
+	while (*query && isspace((unsigned char)*query)) ++query;
+	if (!*query) return -1;
+	char* endp = NULL;
+	long num = strtol(query, &endp, 10);
+	if (endp && endp != query) {
+		while (*endp && isspace((unsigned char)*endp)) ++endp;
+		if (*endp == '\0' && num >= 1 && num <= (long)gShaders.size())
+			return (int)(num - 1);
+	}
+	// Pass 1: exact case-insensitive match
+	for (int i = 0; i < (int)gShaders.size(); i++) {
+		if (_stricmp(gShaders[i].name.c_str(), query) == 0) return i;
+	}
+	// Pass 2: case-insensitive substring match
+	for (int i = 0; i < (int)gShaders.size(); i++) {
+		if (containsCaseInsensitive(gShaders[i].name.c_str(), query)) return i;
+	}
+	return -1;
+}
+
 static void scanToyFolders(const std::string& root);
 
 static void loadAllShaders(bool announce) {
@@ -894,12 +926,11 @@ static void loadAllShaders(bool announce) {
 	gCurrentShader = 0;
 	bool foundDesired = false;
 	if (!gDesiredShaderName.empty()) {
-		for (int i = 0; i < (int)gShaders.size(); i++) {
-			if (_stricmp(gShaders[i].name.c_str(), gDesiredShaderName.c_str()) == 0) {
-				gCurrentShader = i;
-				foundDesired = true;
-				break;
-			}
+		int idx = findShaderIndex(gDesiredShaderName.c_str());
+		if (idx >= 0) {
+			gCurrentShader = idx;
+			gDesiredShaderName = gShaders[idx].name;
+			foundDesired = true;
 		}
 	}
 	// Preserve gDesiredShaderName on a syntax-error reload so fixing the shader and
@@ -1533,9 +1564,18 @@ static void announceCurrentShader() {
 	print("MarmaladeSkies: %s %s", s.name.c_str(), idx);
 }
 
+static void setConsoleVarSafe(const char* name, const char* value) {
+#ifndef MARMALADE_TEST
+	if (*CONSOLE) setVariable(name, value);
+#else
+	(void)name;
+	(void)value;
+#endif
+}
+
 static void setEnabledState(bool enable) {
 	gEnabled = enable;
-	setVariable("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
+	setConsoleVarSafe("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
 	if (gEnabled) {
 		if (gGlReady) gAudio.start(gExcludeGameAudio);
 	} else {
@@ -1632,32 +1672,20 @@ static const char* __cdecl cmdSetFade(void*, int, int argc, const char** argv) {
 }
 
 static const char* __cdecl cmdSetShader(void*, int, int argc, const char** argv) {
-	if (argc != 2 || gShaders.empty()) {
+	if (argc != 2 || !argv[1] || !argv[1][0]) {
 		print("MarmaladeSkies::SetShader(nameOrIndex)  (1-based index matches List())");
 		return "False";
 	}
-	char* endp = NULL;
-	long num = strtol(argv[1], &endp, 10);
-	if (endp && *endp == 0 && argv[1][0] != '\0' && num >= 1 && num <= (long)gShaders.size()) {
-		switchToShader((int)(num - 1));
-		announceCurrentShader();
+	if (gShaders.empty()) {
+		gDesiredShaderName = argv[1];
+		print("MarmaladeSkies: queued shader '%s' for next sky render", argv[1]);
 		return "True";
 	}
-	// Pass 1: exact case-insensitive match
-	for (int i = 0; i < (int)gShaders.size(); i++) {
-		if (_stricmp(gShaders[i].name.c_str(), argv[1]) == 0) {
-			switchToShader(i);
-			announceCurrentShader();
-			return "True";
-		}
-	}
-	// Pass 2: case-insensitive substring match
-	for (int i = 0; i < (int)gShaders.size(); i++) {
-		if (containsCaseInsensitive(gShaders[i].name.c_str(), argv[1])) {
-			switchToShader(i);
-			announceCurrentShader();
-			return "True";
-		}
+	int idx = findShaderIndex(argv[1]);
+	if (idx >= 0) {
+		switchToShader(idx);
+		announceCurrentShader();
+		return "True";
 	}
 	print("MarmaladeSkies: shader '%s' not found.", argv[1]);
 	return "False";
@@ -1793,6 +1821,313 @@ static const char* __cdecl cmdExcludeGameAudio(void*, int, int argc, const char*
 	return "True";
 }
 
+// ---------------------------------------------------------------------------------------
+// Preferences persistence: plugins\MarmaladeSkies.ini + $pref::MarmaladeSkies::* overrides
+// (so settings work both via MarmaladeSkies::Save() and via config\autoexec.cs / ClientPrefs.cs).
+
+static std::string trimPrefText(const std::string& s) {
+	size_t a = 0;
+	while (a < s.size() && isspace((unsigned char)s[a])) ++a;
+	size_t b = s.size();
+	while (b > a && isspace((unsigned char)s[b - 1])) --b;
+	std::string out = s.substr(a, b - a);
+	if (out.size() >= 2 && ((out.front() == '"' && out.back() == '"') ||
+		(out.front() == '\'' && out.back() == '\''))) {
+		out = out.substr(1, out.size() - 2);
+	}
+	return out;
+}
+
+static std::string lowerAsciiStr(const std::string& s) {
+	std::string out;
+	out.reserve(s.size());
+	for (char c : s) out.push_back((char)tolower((unsigned char)c));
+	return out;
+}
+
+static bool parseBoolText(const char* text, bool& out) {
+	if (!text) return false;
+	std::string t = lowerAsciiStr(trimPrefText(text));
+	if (t == "1" || t == "true" || t == "yes" || t == "on") { out = true; return true; }
+	if (t == "0" || t == "false" || t == "no" || t == "off") { out = false; return true; }
+	return false;
+}
+
+static void resetPrefsToDefaults() {
+	gEnabled = true;
+	gAlpha = 1.0f;
+	gBlendMode = 0;
+	gGain = 1.0f;
+	gSpeed = 1.0f;
+	gProjection = 0;
+	gExcludeGameAudio = true;
+	gHorizonBlend = 0.35f;
+	gFadeSec = 2.0f;
+	gAutoCycleSec = 0.0f;
+	gAutoCycleAccum = 0.0f;
+	gCustomHazeOn = false;
+	gCustomHaze[0] = 0.04f;
+	gCustomHaze[1] = 0.03f;
+	gCustomHaze[2] = 0.08f;
+	gDesiredShaderName.clear();
+}
+
+static bool applyPrefEntries(const std::map<std::string, std::string>& rawEntries) {
+	if (rawEntries.empty()) return false;
+	std::map<std::string, std::string> kv;
+	for (const auto& p : rawEntries) {
+		std::string k = lowerAsciiStr(trimPrefText(p.first));
+		std::string v = trimPrefText(p.second);
+		if (!k.empty() && !v.empty()) kv[k] = v;
+	}
+	if (kv.empty()) return false;
+
+	bool anyApplied = false;
+	bool bv = false;
+	float fv = 0.0f;
+
+	auto it = kv.find("enabled");
+	if (it != kv.end() && parseBoolText(it->second.c_str(), bv)) {
+		gEnabled = bv;
+		anyApplied = true;
+	}
+
+	it = kv.find("shader");
+	if (it != kv.end() && !it->second.empty()) {
+		gDesiredShaderName = it->second;
+		anyApplied = true;
+	}
+
+	it = kv.find("autocycle");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		gAutoCycleSec = fv < 0.0f ? 0.0f : fv;
+		gAutoCycleAccum = 0.0f;
+		anyApplied = true;
+	}
+
+	it = kv.find("fade");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		if (fv < 0.0f) fv = 0.0f;
+		if (fv > 10.0f) fv = 10.0f;
+		gFadeSec = fv;
+		anyApplied = true;
+	}
+
+	it = kv.find("alpha");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		if (fv < 0.0f) fv = 0.0f;
+		if (fv > 1.0f) fv = 1.0f;
+		gAlpha = fv;
+		anyApplied = true;
+	}
+
+	it = kv.find("blend");
+	if (it != kv.end()) {
+		std::string b = lowerAsciiStr(it->second);
+		if (b == "0" || b == "normal" || b == "opaque") { gBlendMode = 0; anyApplied = true; }
+		else if (b == "1" || b == "add" || b == "additive") { gBlendMode = 1; anyApplied = true; }
+	}
+
+	it = kv.find("horizonblend");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		if (fv < 0.0f) fv = 0.0f;
+		if (fv > 1.0f) fv = 1.0f;
+		gHorizonBlend = fv;
+		anyApplied = true;
+	}
+
+	it = kv.find("haze");
+	if (it != kv.end()) {
+		std::string h = lowerAsciiStr(it->second);
+		if (h == "map" || h == "default" || h == "reset" || h == "off" || h == "none") {
+			gCustomHazeOn = false;
+			anyApplied = true;
+		} else {
+			for (char& c : h) { if (c == ',') c = ' '; }
+			int r = 0, g = 0, b = 0;
+			if (sscanf_s(h.c_str(), "%d %d %d", &r, &g, &b) == 3) {
+				gCustomHaze[0] = (float)clamp255(r) / 255.0f;
+				gCustomHaze[1] = (float)clamp255(g) / 255.0f;
+				gCustomHaze[2] = (float)clamp255(b) / 255.0f;
+				gCustomHazeOn = true;
+				anyApplied = true;
+			}
+		}
+	}
+
+	it = kv.find("gain");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv)) {
+		if (fv < 0.05f) fv = 0.05f;
+		if (fv > 10.0f) fv = 10.0f;
+		gGain = fv;
+		anyApplied = true;
+	}
+
+	it = kv.find("speed");
+	if (it != kv.end() && parseFiniteFloat(it->second.c_str(), fv) && fv >= 0.0f) {
+		gSpeed = fv;
+		anyApplied = true;
+	}
+
+	it = kv.find("projection");
+	if (it != kv.end()) {
+		std::string p = lowerAsciiStr(it->second);
+		if (p == "0" || p == "dome") { gProjection = 0; anyApplied = true; }
+		else if (p == "1" || p == "cube") { gProjection = 1; anyApplied = true; }
+		else if (p == "2" || p == "screen") { gProjection = 2; anyApplied = true; }
+	}
+
+	it = kv.find("excludegameaudio");
+	if (it != kv.end() && parseBoolText(it->second.c_str(), bv)) {
+		gExcludeGameAudio = bv;
+		anyApplied = true;
+	}
+
+	return anyApplied;
+}
+
+static std::string getPrefsPath() {
+	char path[MAX_PATH] = {};
+	if (gDllModule && GetModuleFileNameA(gDllModule, path, MAX_PATH) > 0) {
+		char* slash = strrchr(path, '\\');
+		if (slash) {
+			strcpy_s(slash + 1, sizeof(path) - (size_t)(slash + 1 - path), "MarmaladeSkies.ini");
+			return std::string(path);
+		}
+	}
+	return "MarmaladeSkies.ini";
+}
+
+static bool loadPrefsFromFile(const std::string& path) {
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path.c_str(), "r") != 0 || !fp) return false;
+	std::map<std::string, std::string> entries;
+	char line[512];
+	while (fgets(line, sizeof(line), fp)) {
+		std::string s = trimPrefText(line);
+		if (s.empty() || s[0] == '#' || s[0] == ';' || s[0] == '[') continue;
+		if (s.size() >= 2 && s[0] == '/' && s[1] == '/') continue;
+		size_t eq = s.find('=');
+		if (eq == std::string::npos) continue;
+		std::string k = trimPrefText(s.substr(0, eq));
+		std::string v = trimPrefText(s.substr(eq + 1));
+		size_t cpos = v.find("//");
+		if (cpos != std::string::npos) v = trimPrefText(v.substr(0, cpos));
+		cpos = v.find('#');
+		if (cpos != std::string::npos) v = trimPrefText(v.substr(0, cpos));
+		if (!k.empty() && !v.empty()) entries[k] = v;
+	}
+	fclose(fp);
+	return applyPrefEntries(entries);
+}
+
+static bool savePrefsToFile(const std::string& path) {
+	FILE* fp = NULL;
+	if (fopen_s(&fp, path.c_str(), "w") != 0 || !fp) return false;
+	std::string activeShader = gDesiredShaderName;
+	if (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
+		activeShader = gShaders[gCurrentShader].name;
+	fprintf(fp, "# MarmaladeSkies %s settings (written by MarmaladeSkies::Save())\n", VERSION);
+	fprintf(fp, "# You can also override any key in config\\autoexec.cs via $pref::MarmaladeSkies::<Key> = ...;\n");
+	fprintf(fp, "# Example: $pref::MarmaladeSkies::Shader = \"02_milkdrop_fluid_warp\";\n");
+	fprintf(fp, "[Settings]\n");
+	fprintf(fp, "Enabled=%s\n", gEnabled ? "true" : "false");
+	if (!activeShader.empty()) fprintf(fp, "Shader=%s\n", activeShader.c_str());
+	if (gAutoCycleSec > 0.0f) fprintf(fp, "AutoCycle=%.2f\n", gAutoCycleSec);
+	if (fabsf(gFadeSec - 2.0f) > 1e-3f) fprintf(fp, "Fade=%.2f\n", gFadeSec);
+	if (fabsf(gAlpha - 1.0f) > 1e-3f) fprintf(fp, "Alpha=%.2f\n", gAlpha);
+	if (gBlendMode != 0) fprintf(fp, "Blend=%d\n", gBlendMode);
+	if (fabsf(gHorizonBlend - 0.35f) > 1e-3f) fprintf(fp, "HorizonBlend=%.2f\n", gHorizonBlend);
+	if (gCustomHazeOn) {
+		fprintf(fp, "Haze=%d %d %d\n",
+			clamp255((int)(gCustomHaze[0] * 255.0f + 0.5f)),
+			clamp255((int)(gCustomHaze[1] * 255.0f + 0.5f)),
+			clamp255((int)(gCustomHaze[2] * 255.0f + 0.5f)));
+	}
+	if (fabsf(gGain - 1.0f) > 1e-3f) fprintf(fp, "Gain=%.2f\n", gGain);
+	if (fabsf(gSpeed - 1.0f) > 1e-3f) fprintf(fp, "Speed=%.2f\n", gSpeed);
+	if (gProjection != 0) fprintf(fp, "Projection=%d\n", gProjection);
+	if (!gExcludeGameAudio) fprintf(fp, "ExcludeGameAudio=false\n");
+	fclose(fp);
+	return true;
+}
+
+#ifndef MARMALADE_TEST
+static bool loadPrefsFromConsoleVars() {
+	if (!*CONSOLE) return false;
+	static const char* kKeys[] = {
+		"Enabled", "Shader", "AutoCycle", "Fade", "Alpha",
+		"Blend", "HorizonBlend", "Haze", "Gain", "Speed",
+		"Projection", "ExcludeGameAudio"
+	};
+	std::map<std::string, std::string> vars;
+	for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+		std::string fullName = std::string("$pref::MarmaladeSkies::") + kKeys[i];
+		const char* val = getVariable(fullName.c_str());
+		if (val && val[0]) vars[kKeys[i]] = val;
+	}
+	return applyPrefEntries(vars);
+}
+#endif
+
+static void loadAllPrefs(bool announce) {
+	resetPrefsToDefaults();
+	const std::string path = getPrefsPath();
+	bool fromIni = loadPrefsFromFile(path);
+	bool fromVars = false;
+#ifndef MARMALADE_TEST
+	fromVars = loadPrefsFromConsoleVars();
+#endif
+	setConsoleVarSafe("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
+	gAudio.setExcludeGameAudio(gExcludeGameAudio);
+	if (gGlReady) {
+		if (gEnabled) gAudio.start(gExcludeGameAudio);
+		else gAudio.stop();
+	}
+	if (!gShaders.empty()) {
+		int idx = gDesiredShaderName.empty() ? 0 : findShaderIndex(gDesiredShaderName.c_str());
+		if (idx >= 0 && idx != gCurrentShader) switchToShader(idx);
+	}
+	if (announce) {
+		const char* src = (fromIni && fromVars) ? "ini + $pref::MarmaladeSkies::*" :
+			(fromVars ? "$pref::MarmaladeSkies::*" : (fromIni ? "MarmaladeSkies.ini" : "defaults"));
+		std::string shName = !gDesiredShaderName.empty() ? gDesiredShaderName :
+			(gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size() ? gShaders[gCurrentShader].name : "(default)");
+		char buf[192];
+		snprintf(buf, sizeof(buf), "enabled=%s, shader=%s (from %s)",
+			gEnabled ? "on" : "off", shName.c_str(), src);
+		print("MarmaladeSkies: loaded prefs: %s", buf);
+	}
+}
+
+static const char* __cdecl cmdSavePrefs(void*, int, int, const char**) {
+	const std::string path = getPrefsPath();
+	if (!savePrefsToFile(path)) {
+		print("MarmaladeSkies: failed to save prefs to %s", path.c_str());
+		return "False";
+	}
+	std::string shName = (gCurrentShader >= 0 && gCurrentShader < (int)gShaders.size())
+		? gShaders[gCurrentShader].name : gDesiredShaderName;
+	print("MarmaladeSkies: saved prefs to %s (shader=%s)", path.c_str(),
+		shName.empty() ? "default" : shName.c_str());
+	return "True";
+}
+
+static const char* __cdecl cmdLoadPrefs(void*, int, int, const char**) {
+	loadAllPrefs(true);
+	return "True";
+}
+
+static const char* __cdecl cmdResetPrefs(void*, int, int, const char**) {
+	resetPrefsToDefaults();
+	setConsoleVarSafe("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
+	gAudio.setExcludeGameAudio(gExcludeGameAudio);
+	if (gGlReady) gAudio.start(gExcludeGameAudio);
+	if (!gShaders.empty() && gCurrentShader != 0) switchToShader(0);
+	print("MarmaladeSkies: reset to defaults. Run Save() to persist.");
+	return "True";
+}
+
 static const char* __cdecl cmdInfo(void*, int, int, const char**) {
 	const char* ver = gGlVersionStr.empty() ? "not yet rendered" : gGlVersionStr.c_str();
 	print("MarmaladeSkies %s | GL: %s", VERSION, ver);
@@ -1851,6 +2186,11 @@ static void addCommands() {
 	addCommand(console, 0, "MarmaladeSkies::SetSpeed", cmdSetSpeed, 0);
 	addCommand(console, 0, "MarmaladeSkies::SetProjection", cmdSetProjection, 0);
 	addCommand(console, 0, "MarmaladeSkies::ExcludeGameAudio", cmdExcludeGameAudio, 0);
+	addCommand(console, 0, "MarmaladeSkies::Save", cmdSavePrefs, 0);
+	addCommand(console, 0, "MarmaladeSkies::SavePrefs", cmdSavePrefs, 0);
+	addCommand(console, 0, "MarmaladeSkies::Load", cmdLoadPrefs, 0);
+	addCommand(console, 0, "MarmaladeSkies::LoadPrefs", cmdLoadPrefs, 0);
+	addCommand(console, 0, "MarmaladeSkies::ResetPrefs", cmdResetPrefs, 0);
 	addCommand(console, 0, "MarmaladeSkies::Info", cmdInfo, 0);
 	setVariable("MarmaladeSkies::Version", VERSION);
 	setVariable("MarmaladeSkies::Enabled", gEnabled ? "True" : "False");
@@ -1922,6 +2262,7 @@ static void __stdcall onFrame() {
 		if (gBootstrap == HookProtectionError)
 			print("MarmaladeSkies: could not restore endFrame page protection.");
 		addCommands();
+		loadAllPrefs(false);
 		setup();
 	}
 	// Stay in the chain. Rewriting this slot during plugin loading could drop a
