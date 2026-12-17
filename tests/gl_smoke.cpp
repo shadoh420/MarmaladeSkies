@@ -398,6 +398,78 @@ static void checkToy(char* camera, const char* folder, bool bake) {
 	}
 }
 
+// The cached sky must point the right way from every camera, hold still between updates
+// while the camera turns, and redraw early, but not every frame, when the camera leaves it.
+static void checkViewCache(char* camera) {
+	GLuint target = 0, color = 0;
+	glGenTextures(1, &color);
+	glBindTexture(GL_TEXTURE_2D, color);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glfn.glGenFramebuffers(1, &target);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, target);
+	glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+	glViewport(0, 0, 256, 256);
+
+	addFixtureShader("test_view_dir",
+		"#version 120\n"
+		"varying vec3 vRay; uniform float uAlpha;\n"
+		"void main() { gl_FragColor = vec4(normalize(vRay) * 0.5 + 0.5, uAlpha); }\n");
+	gShaders.back().useViewCache = true;
+	gShaders.back().viewQuality = 50;
+	gSkyRate = 10;
+	gFadeSec = 0.0f;
+	gBlendMode = 0;
+	gAlpha = 1.0f;
+	switchToShader((int)gShaders.size() - 1);
+	const int& frame = gPairFrame[gActivePair];
+
+	// Compares the corner pixel checkPixel reads, so the whole projection is covered.
+	auto look = [&](const float m[9], const char* what) {
+		memcpy(camera + 0x74, m, 9 * sizeof(float));
+		const float s = 8.5f / 128.0f - 1.0f;
+		float d[3], len = 0.0f;
+		for (int i = 0; i < 3; ++i) {
+			d[i] = m[3 + i] + s * (m[i] + m[6 + i]);
+			len += d[i] * d[i];
+		}
+		len = sqrtf(len);
+		checkPixel(camera, what, 0.5f + 0.5f * d[0] / len, 0.5f + 0.5f * d[1] / len, 0.5f + 0.5f * d[2] / len);
+	};
+	const float views[5][9] = {
+		{  1, 0, 0,   0, 1, 0,   0, 0, 1 },
+		{ -1, 0, 0,   0,-1, 0,   0, 0, 1 },
+		{  0,-1, 0,   1, 0, 0,   0, 0, 1 },
+		{  1, 0, 0,   0, 0, 1,   0,-1, 0 },
+		{  0.7071068f,-0.7071068f,0,  0.5773503f,0.5773503f,0.5773503f,  -0.4082483f,-0.4082483f,0.8164966f },
+	};
+	for (int v = 0; v < 5; ++v) {
+		gPairAccumDt[gActivePair] = 1.0 / 60.0;
+		look(views[v], "cached view direction");
+		require(frame == v + 1, "turning away did not redraw the cached view");
+	}
+	gPairAccumDt[gActivePair] = 0.0;
+	memcpy(camera + 0x74, views[0], sizeof(views[0]));
+	renderMarmaladeSkies(camera);
+	require(frame == 5, "a fast turn redrew the sky more than 60 times a second");
+	gPairAccumDt[gActivePair] = 1.0 / 60.0;
+	require(gSkyView[gActivePair].width == 144, "shader quality did not scale the cached view");
+	look(views[0], "cached view reset");
+	gPairAccumDt[gActivePair] = 0.0;
+	const int held = frame;
+	const float c = cosf(0.02f), s = sinf(0.02f);
+	const float turned[9] = { c, s, 0, -s, c, 0, 0, 0, 1 };
+	look(turned, "cached view after a small turn");
+	require(frame == held, "a small turn redrew the sky before its next update");
+
+	const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+	memcpy(camera + 0x74, identity, sizeof(identity));
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glfn.glDeleteFramebuffers(1, &target);
+	glDeleteTextures(1, &color);
+	gSkyRate = 0;
+	printf("Sky view cache direction, quality, reprojection and rate limit passed.\n");
+}
+
 int main(int argc, char** argv) {
 	float parsed = 0;
 	require(!parseFiniteFloat("NaN", parsed) && !parseFiniteFloat("inf", parsed) &&
@@ -484,70 +556,7 @@ int main(int argc, char** argv) {
 	checkFeedback(camera, 1);
 	checkCompositing(camera);
 
-	// Verify frustum-culled 3D cubemap sky cache across all 6 faces & diagonals + rate limiting
-	{
-		GLuint cubeRt = 0, cubeCol = 0;
-		glGenTextures(1, &cubeCol);
-		glBindTexture(GL_TEXTURE_2D, cubeCol);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 17, 17, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-		glfn.glGenFramebuffers(1, &cubeRt);
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, cubeRt);
-		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, cubeCol, 0);
-		glViewport(0, 0, 17, 17);
-
-		ShaderEntry dirCube = {};
-		dirCube.name = "test_cube_dir";
-		dirCube.useCubeCache = true;
-		dirCube.program = linkProgram(VERTEX_SHADER_120_SRC,
-			"#version 120\n"
-			"varying vec3 vRay; uniform float uAlpha;\n"
-			"void main() { gl_FragColor = vec4(normalize(vRay) * 0.5 + 0.5, uAlpha); }\n",
-			"test_cube_dir");
-		require(dirCube.program != 0, "cube dir fixture did not link");
-		populateUniforms(dirCube);
-		gShaders.push_back(dirCube);
-
-		gSkyRate = 10; // 100ms interval so 7 glReadPixels calls stay inside tick 1
-		gCubeSize = 256;
-		gFadeSec = 0.0f;
-		gBlendMode = 0;
-		gAlpha = 1.0f;
-		switchToShader((int)gShaders.size() - 1);
-
-		// Test all 6 cardinal view directions (+Y, -Y, +X, -X, +Z, -Z) and a 3-face corner diagonal
-		const float views[7][9] = {
-			{  1, 0, 0,   0, 1, 0,   0, 0, 1 }, // fwd = +Y -> (0.5, 1.0, 0.5)
-			{ -1, 0, 0,   0,-1, 0,   0, 0, 1 }, // fwd = -Y -> (0.5, 0.0, 0.5)
-			{  0,-1, 0,   1, 0, 0,   0, 0, 1 }, // fwd = +X -> (1.0, 0.5, 0.5)
-			{  0, 1, 0,  -1, 0, 0,   0, 0, 1 }, // fwd = -X -> (0.0, 0.5, 0.5)
-			{  1, 0, 0,   0, 0, 1,   0,-1, 0 }, // fwd = +Z -> (0.5, 0.5, 1.0)
-			{  1, 0, 0,   0, 0,-1,   0, 1, 0 }, // fwd = -Z -> (0.5, 0.5, 0.0)
-			{  0.7071068f,-0.7071068f,0,  0.5773503f,0.5773503f,0.5773503f,  -0.4082483f,-0.4082483f,0.8164966f }, // corner
-		};
-		const float expect[7][3] = {
-			{ 0.5f, 1.0f, 0.5f },
-			{ 0.5f, 0.0f, 0.5f },
-			{ 1.0f, 0.5f, 0.5f },
-			{ 0.0f, 0.5f, 0.5f },
-			{ 0.5f, 0.5f, 1.0f },
-			{ 0.5f, 0.5f, 0.0f },
-			{ 0.5f + 0.5f * 0.5773503f, 0.5f + 0.5f * 0.5773503f, 0.5f + 0.5f * 0.5773503f },
-		};
-		for (int v = 0; v < 7; ++v) {
-			memcpy(camera + 0x74, views[v], sizeof(views[v]));
-			checkPixel(camera, "cubemap direction round-trip", expect[v][0], expect[v][1], expect[v][2]);
-		}
-		// Rapid frames at 60Hz rate limit must reuse cached faces without advancing shader iFrame
-		require(gPairFrame[gActivePair] == 1, "cubemap rate limit advanced frame too early");
-		memcpy(camera + 0x74, identity, sizeof(identity));
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
-		glfn.glDeleteFramebuffers(1, &cubeRt);
-		glDeleteTextures(1, &cubeCol);
-		gSkyRate = 0;
-		printf("Cubemap 6-face direction round-trip and rate-limit passed.\n");
-	}
+	checkViewCache(camera);
 
 	if (argc > 1 || GetFileAttributesA("tests\\toy\\channels.txt") != INVALID_FILE_ATTRIBUTES)
 		checkToy(camera, argc > 1 ? argv[1] : NULL, argc > 2 && !strcmp(argv[2], "bake"));
@@ -558,6 +567,10 @@ int main(int argc, char** argv) {
 		require(gEnabled && fabsf(gHorizonBlend - 0.35f) < 1e-3f, "default prefs are enabled with horizon 0.35");
 		require(findShaderIndex("fluid") == feedback, "findShaderIndex matches substring");
 		require(findShaderIndex("2") == 1, "findShaderIndex matches 1-based index");
+		const char* query[] = { "Get", "name", "2" };
+		require(gShaders[1].name == cmdGet(NULL, 0, 3, query), "Get returns a sky's name");
+		query[1] = "SkyQuality";
+		require(!strcmp(cmdGet(NULL, 0, 2, query), "100"), "Get returns a setting");
 
 		switchToShader(feedback);
 		gHorizonBlend = 0.52f;
@@ -568,17 +581,17 @@ int main(int argc, char** argv) {
 		gCustomHaze[1] = 30.0f / 255.0f;
 		gCustomHaze[2] = 60.0f / 255.0f;
 		gSkyRate = 30;
-		gCubeSize = 384;
+		gSkyQuality = 60;
 		gHidePlanets = false;
 		const std::string iniPath = "Release\\test_marmalade_prefs.ini";
 		require(savePrefsToFile(iniPath), "savePrefsToFile failed");
 
 		resetPrefsToDefaults();
-		require(gSkyRate == 60 && gCubeSize == 512 && gHidePlanets, "default perf/planet prefs mismatch");
+		require(gSkyRate == 60 && gSkyQuality == 100 && gHidePlanets, "default perf/planet prefs mismatch");
 		require(loadPrefsFromFile(iniPath), "loadPrefsFromFile failed");
 		require(gDesiredShaderName == feedbackName && fabsf(gHorizonBlend - 0.52f) < 1e-3f &&
 			fabsf(gAutoCycleSec - 45.0f) < 1e-3f && fabsf(gSpeed - 1.4f) < 1e-3f && gCustomHazeOn &&
-			gSkyRate == 30 && gCubeSize == 384 && !gHidePlanets,
+			gSkyRate == 30 && gSkyQuality == 60 && !gHidePlanets,
 			"MarmaladeSkies ini round-trip mismatch");
 
 		std::map<std::string, std::string> nextEntries;

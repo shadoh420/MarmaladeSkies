@@ -9,3 +9,6 @@ Image.rgba.tmp
 .vs/
 Release/
 Debug/
+/AGENTS.md
+/CLAUDE.md
+/Docs/
