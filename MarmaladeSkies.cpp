@@ -411,7 +411,7 @@ static const char* VIEW_PROJECT_SHADER_SRC =
 "uniform float uAlpha;\n"
 "varying vec3 vRay;\n"
 "void main() {\n"
-"    vec2 ndc = vec2(dot(vRay, uViewX), dot(vRay, uViewY)) / dot(vRay, uViewZ);\n"
+"    vec2 ndc = vec2(dot(vRay, uViewX), dot(vRay, uViewY)) / max(dot(vRay, uViewZ), 1e-5);\n"
 "    gl_FragColor = vec4(texture2D(uTex, ndc * 0.5 + 0.5).rgb, uAlpha);\n"
 "}\n";
 
@@ -551,6 +551,7 @@ struct SkyView {
 	GLuint fbo, tex;
 	int width, height;
 	float invX[3], invY[3], invZ[3]; // inverse of the cached camera basis
+	float scale[2];                  // how much wider than the screen that basis is
 };
 static SkyView gSkyView[2] = {};
 static double gLastAudioUploadTime = -1.0;
@@ -1374,17 +1375,18 @@ static void cross3(const float a[3], const float b[3], float out[3]) {
 	out[2] = a[0] * b[1] - a[1] * b[0];
 }
 
-// True if every ray on the live screen lies inside the cached view. The mapping is
-// projective, so checking the four corners covers the whole screen.
-static bool viewCoversScreen(const SkyView& v, const float F[3], const float R[3], const float U[3]) {
+// How far the live screen reaches into the cached view on each axis; above 1 is outside it.
+// The mapping is projective, so the four corners bound the whole screen.
+static void viewReach(const SkyView& v, const float F[3], const float R[3], const float U[3], float reach[2]) {
+	reach[0] = reach[1] = 0.0f;
 	for (int c = 0; c < 4; ++c) {
 		const float sx = (c & 1) ? 1.0f : -1.0f, sy = (c & 2) ? 1.0f : -1.0f;
 		float d[3];
 		for (int i = 0; i < 3; ++i) d[i] = F[i] + sx * R[i] + sy * U[i];
 		const float z = dot3(d, v.invZ);
-		if (z <= 0.0f || fabsf(dot3(d, v.invX)) > z || fabsf(dot3(d, v.invY)) > z) return false;
+		reach[0] = (std::max)(reach[0], z > 0.0f ? fabsf(dot3(d, v.invX)) / z : 1e6f);
+		reach[1] = (std::max)(reach[1], z > 0.0f ? fabsf(dot3(d, v.invY)) / z : 1e6f);
 	}
-	return true;
 }
 
 // True when this pair should advance its animation now. dt then covers all skipped frames.
@@ -1403,8 +1405,7 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 	const float camUp[3], const float haze[3], bool& advanced) {
 	if (!glfn.hasFbo || !gViewProg || vp[2] < 1 || vp[3] < 1) return false;
 	SkyView& v = gSkyView[pair];
-	// A border of 1/16 of the screen on each side absorbs normal turning between updates. A
-	// faster turn or a zoom out leaves the cached view and renders a new one at once.
+	// A border of 1/16 of the screen on each side absorbs slow turning between updates.
 	const int borderX = vp[2] / 16, borderY = vp[3] / 16;
 	const int width = vp[2] + 2 * borderX, height = vp[3] + 2 * borderY;
 	const int quality = gSkyQuality * (sh.viewQuality ? sh.viewQuality : 100) / 100;
@@ -1415,12 +1416,23 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 		return false;
 	}
 
-	advanced = updateDue(pair, gPairFrame[pair], dt, resized || !viewCoversScreen(v, camFwd, camRight, camUp));
+	// Leaving the cached view renders early, but never more than 60 times a second: redrawing
+	// every frame of a fast turn would saturate the GPU. Uncovered edges repeat until then.
+	float reach[2];
+	viewReach(v, camFwd, camRight, camUp, reach);
+	const bool outside = reach[0] > 1.0f || reach[1] > 1.0f;
+	advanced = updateDue(pair, gPairFrame[pair], dt,
+		resized || (outside && gPairAccumDt[pair] + dt >= 1.0 / 60.0));
 	if (advanced) {
+		// Expect the next interval to turn as far as the last one did, and spread the same
+		// pixels over a view wide enough for it. Standing still gives exactly screen resolution.
+		const float rest[2] = { (float)width / (float)vp[2], (float)height / (float)vp[3] };
+		for (int i = 0; i < 2; ++i)
+			v.scale[i] = (std::max)(rest[i], (std::min)(2.0f, reach[i] * v.scale[i] * 1.05f));
 		float right[3], up[3];
 		for (int i = 0; i < 3; ++i) {
-			right[i] = camRight[i] * (float)width / (float)vp[2];
-			up[i] = camUp[i] * (float)height / (float)vp[3];
+			right[i] = camRight[i] * v.scale[0];
+			up[i] = camUp[i] * v.scale[1];
 		}
 		// d = k * (F + x*R + y*U) inverts to x = d.(UxF) / d.(RxU), y = d.(FxR) / d.(RxU).
 		// The triple product's sign depends on the basis handedness; make invZ point forward.

@@ -399,7 +399,7 @@ static void checkToy(char* camera, const char* folder, bool bake) {
 }
 
 // The cached sky must point the right way from every camera, hold still between updates
-// while the camera turns, and redraw at once when the camera leaves what it holds.
+// while the camera turns, and redraw early, but not every frame, when the camera leaves it.
 static void checkViewCache(char* camera) {
 	GLuint target = 0, color = 0;
 	glGenTextures(1, &color);
@@ -443,9 +443,15 @@ static void checkViewCache(char* camera) {
 		{  0.7071068f,-0.7071068f,0,  0.5773503f,0.5773503f,0.5773503f,  -0.4082483f,-0.4082483f,0.8164966f },
 	};
 	for (int v = 0; v < 5; ++v) {
+		gPairAccumDt[gActivePair] = 1.0 / 60.0;
 		look(views[v], "cached view direction");
 		require(frame == v + 1, "turning away did not redraw the cached view");
 	}
+	gPairAccumDt[gActivePair] = 0.0;
+	memcpy(camera + 0x74, views[0], sizeof(views[0]));
+	renderMarmaladeSkies(camera);
+	require(frame == 5, "a fast turn redrew the sky more than 60 times a second");
+	gPairAccumDt[gActivePair] = 1.0 / 60.0;
 	require(gSkyView[gActivePair].width == 144, "shader quality did not scale the cached view");
 	look(views[0], "cached view reset");
 	gPairAccumDt[gActivePair] = 0.0;
