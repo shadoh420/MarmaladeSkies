@@ -8,7 +8,7 @@ Play music in Spotify, a browser or any other player and the sky reacts to it. G
 
 ## Install
 
-Download the zip from [Releases](https://github.com/shadoh420/MarmaladeSkies/releases), then copy into your Tribes folder:
+Download the zip from [Releases](https://github.com/shadohT1/MarmaladeSkies/releases), then copy into your Tribes folder:
 
 | From the zip | To |
 |---|---|
@@ -16,7 +16,7 @@ Download the zip from [Releases](https://github.com/shadoh420/MarmaladeSkies/rel
 | everything inside `shaders\` | `plugins\MarmaladeSkies\` |
 | `SkyPicker.acs.cs` | `config\Modules\` |
 
-Start Tribes in OpenGL mode. More skies: [MarmaladeSkies-ShadertoyPack](https://github.com/shadoh420/MarmaladeSkies-ShadertoyPack).
+Start Tribes in OpenGL mode. More skies: [MarmaladeSkies-ShadertoyPack](https://github.com/shadohT1/MarmaladeSkies-ShadertoyPack).
 
 ## Choosing a sky
 
