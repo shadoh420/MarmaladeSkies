@@ -8,9 +8,8 @@
 
 $SkyPicker::KeyMod = "alt";
 $SkyPicker::Key = "k";
-$SkyPicker::DefaultFracPos = "0.5 0.75 0";
 
-$SkyPicker::W = 300;
+$SkyPicker::W = 392;
 $SkyPicker::H = 122;
 
 // label, MarmaladeSkies::Get key, step, lowest, highest
@@ -123,6 +122,11 @@ function SkyPicker::Open() {
 	if ($SkyPicker::KeysPushed)
 		return;
 	$SkyPicker::KeysPushed = true;
+	// Until the HUD has been moved and saved once, place it low in the middle of the screen.
+	if ($pref::hudPositions["SkyPicker::Hud"] == "") {
+		%size = Control::getExtent("playGui");
+		Control::setPosition("SkyPicker::Hud", floor((getWord(%size, 0) - $SkyPicker::W) / 2), floor(getWord(%size, 1) * 0.68));
+	}
 	pushActionMap("skypicker.sae");
 	Control::setVisible("SkyPicker::Hud", true);
 	SkyPicker::Loop();
@@ -170,11 +174,9 @@ function SkyPicker::Init() {
 	$SkyPicker::Ready = true;
 	$SkyPicker::Line = 0;
 	Hud::New::Shaded("SkyPicker::Hud", 0, 0, $SkyPicker::W, $SkyPicker::H, SkyPicker::Wake, SkyPicker::Close);
-	if ($pref::hudPositions["SkyPicker::Hud"] == "")
-		$Hud::Huds["SkyPicker::Hud"].fracPos = $SkyPicker::DefaultFracPos;
 	Control::setVisible("SkyPicker::Hud", false);
-	newObject("SkyPicker::Labels", FearGuiFormattedText, 8, 6, 92, $SkyPicker::H - 6);
-	newObject("SkyPicker::Values", FearGuiFormattedText, 104, 6, $SkyPicker::W - 108, $SkyPicker::H - 6);
+	newObject("SkyPicker::Labels", FearGuiFormattedText, 8, 6, 108, $SkyPicker::H - 6);
+	newObject("SkyPicker::Values", FearGuiFormattedText, 118, 6, $SkyPicker::W - 122, $SkyPicker::H - 6);
 	Hud::Add("SkyPicker::Hud", "SkyPicker::Labels");
 	Hud::Add("SkyPicker::Hud", "SkyPicker::Values");
 
