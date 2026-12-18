@@ -561,6 +561,7 @@ struct SkyView {
 	ViewBasis shown, next;
 	bool drawing;                    // a redraw is in progress
 	int strip;                       // strips of it already drawn
+	unsigned startedAt, delay;       // frame it started; frames the last one took to show
 	float fwd[3], right[3], up[3];   // its camera, time and audio
 	double elapsed;
 	AudioSnapshot snap;
@@ -1461,12 +1462,23 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 			restart || (outside && gPairAccumDt[pair] + dt >= 1.0 / 60.0));
 	}
 	if (advanced) {
-		// Expect the next interval to turn as far as the last one did, and spread the same
-		// pixels over a view wide enough for it. Standing still gives exactly screen resolution.
+		// Expect the camera to keep turning as fast as since the last redraw started, for the
+		// interval plus the frames this picture waits before it is shown, and spread the same
+		// pixels over a view wide enough for that. Standing still gives exactly screen resolution.
+		const unsigned interval = gFrameCounter - v.startedAt;
+		const float late = interval ? (std::min)(1.0f, (float)v.delay / (float)interval) : 0.0f;
+		v.startedAt = gFrameCounter;
 		const float rest[2] = { (float)width / (float)vp[2], (float)height / (float)vp[3] };
 		ViewBasis& n = v.next;
-		for (int i = 0; i < 2; ++i)
-			n.scale[i] = (std::max)(rest[i], (std::min)(2.0f, reach[i] * v.shown.scale[i] * 1.05f));
+		// Extrapolate the turn as an angle: in screen units it grows faster than linearly.
+		const float fwdLen = sqrtf(dot3(camFwd, camFwd));
+		const float halfTan[2] = { sqrtf(dot3(camRight, camRight)) / fwdLen, sqrtf(dot3(camUp, camUp)) / fwdLen };
+		for (int i = 0; i < 2; ++i) {
+			const float half = atanf(halfTan[i]);
+			const float seen = atanf(reach[i] * v.shown.scale[i] * halfTan[i]);
+			const float want = (std::min)(1.5f, half + (1.0f + late) * (seen - half));
+			n.scale[i] = (std::max)(rest[i], (std::min)(2.0f, tanf(want) / halfTan[i] * 1.05f));
+		}
 		for (int i = 0; i < 3; ++i) {
 			v.fwd[i] = camFwd[i];
 			v.right[i] = camRight[i] * n.scale[0];
@@ -1524,6 +1536,7 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 		v.strip += strips;
 		if (v.strip == VIEW_STRIPS) {
 			v.drawing = false;
+			v.delay = gFrameCounter - v.startedAt;
 			v.front = 1 - v.front;
 			v.shown = v.next;
 		}

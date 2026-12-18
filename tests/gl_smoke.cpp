@@ -500,6 +500,33 @@ static void checkViewCache(char* camera) {
 		require(abs((int)cache[i] - (int)cache[0]) <= 1, "strips of one redraw used different times");
 	require(abs((int)cache[0] - 64) <= 2, "the redraw did not use its starting time");
 
+	// A steady 10 degree turn per update (600 degrees a second at 60 updates) must stay inside
+	// the shown view on every frame, although each picture is shown only after it has been
+	// drawn: with a redraw every 8 frames (drawing takes the whole interval) and every 23
+	// (about 1400 FPS).
+	for (int every : { 8, 23 }) {
+		float worst = 0.0f;
+		float yaw = 0.0f;
+		for (int f = 0; f < every * 10; ++f) {
+			yaw += 0.1745f / (float)every;
+			const float c = cosf(yaw), s = sinf(yaw);
+			const float m[9] = { c, s, 0, -s, c, 0, 0, 0, 1 };
+			memcpy(camera + 0x74, m, sizeof(m));
+			if (f % every == 0) gPairAccumDt[gActivePair] = 1.0;
+			renderMarmaladeSkies(camera);
+			gPairAccumDt[gActivePair] = 0.0;
+			float reach[2];
+			viewReach(view.shown, m + 3, m, m + 6, reach);
+			if (f >= every * 4) worst = (std::max)(worst, reach[0]);
+			if (f >= every * 4 && (reach[0] > 1.0f || reach[1] > 1.0f)) {
+				fprintf(stderr, "GL smoke: turn left the shown view at frame %d (redraw every %d): reach %.3f\n",
+					f, every, reach[0]);
+				exit(1);
+			}
+		}
+		printf("Steady turn, redraw every %d frames: worst reach %.3f\n", every, worst);
+	}
+
 	const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 	memcpy(camera + 0x74, identity, sizeof(identity));
 	glfn.glBindFramebuffer(GL_FRAMEBUFFER, 0);
