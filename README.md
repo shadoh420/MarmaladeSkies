@@ -22,7 +22,7 @@ Start Tribes in OpenGL mode. More skies: [MarmaladeSkies-ShadertoyPack](https://
 
 Press **Alt+K** in a game to open the sky picker. Up and down choose a line, left and right change it, and the sky changes behind the menu. Press Alt+K again to close it; your settings are saved.
 
-The picker takes the arrow keys only while it is open. To use another key, edit the top of `SkyPicker.acs.cs`. It needs a config that has `Core\Hud.cs`, such as LastHope. With any other config, use the console commands below.
+The picker takes the arrow keys only while it is open. Under the binds in Options you can set your own keys for **Sky menu**, **Custom skies on/off**, **Next sky** and **Previous sky**. To change the Alt+K default itself, edit the top of `SkyPicker.acs.cs`. If the TangerineTrees terrain menu is open, opening the sky picker closes it, since both use the arrow keys. It needs a config that has `Core\Hud.cs`, such as LastHope. With any other config, use the console commands below.
 
 If the game slows down, lower **Resolution** in the picker.
 
