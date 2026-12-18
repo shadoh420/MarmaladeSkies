@@ -547,12 +547,28 @@ static bool gFboHdr = false;
 // Per-pair cached 3D sky view. Expensive skies render here at most gSkyRate times a second,
 // slightly wider than the screen, so the GPU is not saturated at uncapped FPS while mouse look
 // stays smooth. Rendering at screen resolution keeps the sky as sharp as a direct draw.
-struct SkyView {
-	GLuint fbo, tex;
-	int width, height;
+// A redraw is spread over a few frames, strip by strip, into the hidden texture, and shown
+// only when complete, so no single frame pays for the whole sky.
+struct ViewBasis {
 	float invX[3], invY[3], invZ[3]; // inverse of the cached camera basis
 	float scale[2];                  // how much wider than the screen that basis is
 };
+struct SkyView {
+	GLuint fbo[2], tex[2];           // tex[front] is shown, the other one is being drawn
+	GLuint audioTex;                 // the audio texture as it was when the redraw started
+	int front;
+	int width, height;
+	ViewBasis shown, next;
+	bool drawing;                    // a redraw is in progress
+	int strip;                       // strips of it already drawn
+	unsigned startedAt, delay;       // frame it started; frames the last one took to show
+	float fwd[3], right[3], up[3];   // its camera, time and audio
+	double elapsed;
+	AudioSnapshot snap;
+	float dt;
+	int frame;
+};
+static const int VIEW_STRIPS = 8;
 static SkyView gSkyView[2] = {};
 static double gLastAudioUploadTime = -1.0;
 
@@ -1078,25 +1094,38 @@ static void initFeedbackFbos() {
 static bool ensureSkyView(int pair, int width, int height, bool& resized) {
 	SkyView& v = gSkyView[pair];
 	resized = v.width != width || v.height != height;
-	if (!resized) return v.fbo != 0;
+	if (!resized) return v.fbo[0] != 0;
 	v.width = width;
 	v.height = height;
-	v.tex = TEX_ID_VIEW_BASE + (GLuint)pair;
+	v.drawing = false;
 	glfn.glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, v.tex);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-	if (!v.fbo) glfn.glGenFramebuffers(1, &v.fbo);
-	glfn.glBindFramebuffer(GL_FRAMEBUFFER, v.fbo);
-	glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v.tex, 0);
-	if (glfn.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-		glfn.glDeleteFramebuffers(1, &v.fbo);
-		v.fbo = 0; // stays off at this size; the caller draws directly
+	if (!v.audioTex) {
+		v.audioTex = TEX_ID_AUDIO + 1 + (GLuint)pair;
+		glBindTexture(GL_TEXTURE_2D, v.audioTex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, 512, 2, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
 	}
-	return v.fbo != 0;
+	for (int b = 0; b < 2; ++b) {
+		v.tex[b] = TEX_ID_VIEW_BASE + (GLuint)(2 * pair + b);
+		glBindTexture(GL_TEXTURE_2D, v.tex[b]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		if (!v.fbo[b]) glfn.glGenFramebuffers(1, &v.fbo[b]);
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, v.fbo[b]);
+		glfn.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, v.tex[b], 0);
+		if (glfn.glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			glfn.glDeleteFramebuffers(2, v.fbo);
+			v.fbo[0] = v.fbo[1] = 0; // stays off at this size; the caller draws directly
+			return false;
+		}
+	}
+	return true;
 }
 
 static void queuePairClear(int pair) {
@@ -1377,7 +1406,7 @@ static void cross3(const float a[3], const float b[3], float out[3]) {
 
 // How far the live screen reaches into the cached view on each axis; above 1 is outside it.
 // The mapping is projective, so the four corners bound the whole screen.
-static void viewReach(const SkyView& v, const float F[3], const float R[3], const float U[3], float reach[2]) {
+static void viewReach(const ViewBasis& v, const float F[3], const float R[3], const float U[3], float reach[2]) {
 	reach[0] = reach[1] = 0.0f;
 	for (int c = 0; c < 4; ++c) {
 		const float sx = (c & 1) ? 1.0f : -1.0f, sy = (c & 2) ? 1.0f : -1.0f;
@@ -1405,6 +1434,7 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 	const float camUp[3], const float haze[3], bool& advanced) {
 	if (!glfn.hasFbo || !gViewProg || vp[2] < 1 || vp[3] < 1) return false;
 	SkyView& v = gSkyView[pair];
+	const float frameDt = dt;
 	// A border of 1/16 of the screen on each side absorbs slow turning between updates.
 	const int borderX = vp[2] / 16, borderY = vp[3] / 16;
 	const int width = vp[2] + 2 * borderX, height = vp[3] + 2 * borderY;
@@ -1419,51 +1449,111 @@ static bool renderCachedView(const ShaderEntry& sh, int pair, float dt, const GL
 	// Leaving the cached view renders early, but never more than 60 times a second: redrawing
 	// every frame of a fast turn would saturate the GPU. Uncovered edges repeat until then.
 	float reach[2];
-	viewReach(v, camFwd, camRight, camUp, reach);
+	viewReach(v.shown, camFwd, camRight, camUp, reach);
 	const bool outside = reach[0] > 1.0f || reach[1] > 1.0f;
-	advanced = updateDue(pair, gPairFrame[pair], dt,
-		resized || (outside && gPairAccumDt[pair] + dt >= 1.0 / 60.0));
+	// A new size or a new shader on this pair has nothing to show yet: draw it whole now.
+	const bool restart = resized || gPairFrame[pair] == 0;
+	if (restart) v.drawing = false;
+	advanced = false;
+	if (v.drawing) {
+		gPairAccumDt[pair] += (double)dt; // the next interval counts from this redraw's start
+	} else {
+		advanced = updateDue(pair, gPairFrame[pair], dt,
+			restart || (outside && gPairAccumDt[pair] + dt >= 1.0 / 60.0));
+	}
 	if (advanced) {
-		// Expect the next interval to turn as far as the last one did, and spread the same
-		// pixels over a view wide enough for it. Standing still gives exactly screen resolution.
+		// Expect the camera to keep turning as fast as since the last redraw started, for the
+		// interval plus the frames this picture waits before it is shown, and spread the same
+		// pixels over a view wide enough for that. Standing still gives exactly screen resolution.
+		const unsigned interval = gFrameCounter - v.startedAt;
+		const float late = interval ? (std::min)(1.0f, (float)v.delay / (float)interval) : 0.0f;
+		v.startedAt = gFrameCounter;
 		const float rest[2] = { (float)width / (float)vp[2], (float)height / (float)vp[3] };
-		for (int i = 0; i < 2; ++i)
-			v.scale[i] = (std::max)(rest[i], (std::min)(2.0f, reach[i] * v.scale[i] * 1.05f));
-		float right[3], up[3];
+		ViewBasis& n = v.next;
+		// Extrapolate the turn as an angle: in screen units it grows faster than linearly.
+		const float fwdLen = sqrtf(dot3(camFwd, camFwd));
+		const float halfTan[2] = { sqrtf(dot3(camRight, camRight)) / fwdLen, sqrtf(dot3(camUp, camUp)) / fwdLen };
+		for (int i = 0; i < 2; ++i) {
+			const float half = atanf(halfTan[i]);
+			const float seen = atanf(reach[i] * v.shown.scale[i] * halfTan[i]);
+			const float want = (std::min)(1.5f, half + (1.0f + late) * (seen - half));
+			n.scale[i] = (std::max)(rest[i], (std::min)(2.0f, tanf(want) / halfTan[i] * 1.05f));
+		}
 		for (int i = 0; i < 3; ++i) {
-			right[i] = camRight[i] * v.scale[0];
-			up[i] = camUp[i] * v.scale[1];
+			v.fwd[i] = camFwd[i];
+			v.right[i] = camRight[i] * n.scale[0];
+			v.up[i] = camUp[i] * n.scale[1];
 		}
 		// d = k * (F + x*R + y*U) inverts to x = d.(UxF) / d.(RxU), y = d.(FxR) / d.(RxU).
 		// The triple product's sign depends on the basis handedness; make invZ point forward.
-		cross3(up, camFwd, v.invX);
-		cross3(camFwd, right, v.invY);
-		cross3(right, up, v.invZ);
-		if (dot3(v.invZ, camFwd) < 0.0f)
-			for (int i = 0; i < 3; ++i) { v.invX[i] = -v.invX[i]; v.invY[i] = -v.invY[i]; v.invZ[i] = -v.invZ[i]; }
-
-		glfn.glBindFramebuffer(GL_FRAMEBUFFER, v.fbo);
+		cross3(v.up, camFwd, n.invX);
+		cross3(camFwd, v.right, n.invY);
+		cross3(v.right, v.up, n.invZ);
+		if (dot3(n.invZ, camFwd) < 0.0f)
+			for (int i = 0; i < 3; ++i) { n.invX[i] = -n.invX[i]; n.invY[i] = -n.invY[i]; n.invZ[i] = -n.invZ[i]; }
+		// Every strip uses the time and audio of the redraw's start, so strips meet without seams.
+		v.elapsed = gElapsed;
+		v.snap = gSnap;
+		v.dt = dt;
+		v.frame = gPairFrame[pair];
+		glfn.glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, v.audioTex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, v.snap.tex);
+		v.drawing = true;
+		v.strip = 0;
+	}
+	if (v.drawing) {
+		// One strip a frame, unless that would not finish within the update interval (below
+		// VIEW_STRIPS * rate FPS); all of them when there is nothing to show yet.
+		int strips = restart ? VIEW_STRIPS : (int)ceilf(VIEW_STRIPS * frameDt * (float)gSkyRate);
+		strips = (std::max)(1, (std::min)(strips, VIEW_STRIPS - v.strip));
+		glfn.glBindFramebuffer(GL_FRAMEBUFFER, v.fbo[1 - v.front]);
 		glViewport(0, 0, v.width, v.height);
 		glDisable(GL_BLEND);
 		glfn.glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, gAudioTex);
+		glBindTexture(GL_TEXTURE_2D, v.audioTex);
 		glfn.glUseProgram(sh.program);
-		bindShaderUniforms(sh, gPairFrame[pair], dt, (float)v.width, (float)v.height, 1.0f,
-			camFwd, right, up, haze);
-		drawFullscreenQuad();
+		std::swap(gElapsed, v.elapsed); // bindShaderUniforms reads the globals
+		std::swap(gSnap, v.snap);
+		bindShaderUniforms(sh, v.frame, v.dt, (float)v.width, (float)v.height, 1.0f,
+			v.fwd, v.right, v.up, haze);
+		std::swap(gElapsed, v.elapsed);
+		std::swap(gSnap, v.snap);
+		// Vertical strips: each crosses the horizon, where most skies spend their time, so
+		// strips cost about the same. Edges fall on even pixel columns, and vRay is linear in
+		// vNdc, so a part of the quad shades exactly the pixels the whole quad would.
+		const int end = v.strip + strips;
+		const int col0 = (v.width * v.strip / VIEW_STRIPS) & ~1;
+		const int col1 = end == VIEW_STRIPS ? v.width : (v.width * end / VIEW_STRIPS) & ~1;
+		const float x0 = -1.0f + 2.0f * (float)col0 / (float)v.width;
+		const float x1 = -1.0f + 2.0f * (float)col1 / (float)v.width;
+		glBegin(GL_QUADS);
+		glVertex2f(x0, -1.0f);
+		glVertex2f(x1, -1.0f);
+		glVertex2f(x1,  1.0f);
+		glVertex2f(x0,  1.0f);
+		glEnd();
+		v.strip += strips;
+		if (v.strip == VIEW_STRIPS) {
+			v.drawing = false;
+			v.delay = gFrameCounter - v.startedAt;
+			v.front = 1 - v.front;
+			v.shown = v.next;
+		}
 		glfn.glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);
 		glViewport(vp[0], vp[1], vp[2], vp[3]);
 	}
 
+	const ViewBasis& b = v.shown;
 	setBlendState(alphaVal, forceBlend);
 	glfn.glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, v.tex);
+	glBindTexture(GL_TEXTURE_2D, v.tex[v.front]);
 	glfn.glUseProgram(gViewProg);
 	if (gViewLocTex >= 0) glfn.glUniform1i(gViewLocTex, 0);
 	if (gViewLocAlpha >= 0) glfn.glUniform1f(gViewLocAlpha, alphaVal);
-	if (gViewLocX >= 0) glfn.glUniform3f(gViewLocX, v.invX[0], v.invX[1], v.invX[2]);
-	if (gViewLocY >= 0) glfn.glUniform3f(gViewLocY, v.invY[0], v.invY[1], v.invY[2]);
-	if (gViewLocZ >= 0) glfn.glUniform3f(gViewLocZ, v.invZ[0], v.invZ[1], v.invZ[2]);
+	if (gViewLocX >= 0) glfn.glUniform3f(gViewLocX, b.invX[0], b.invX[1], b.invX[2]);
+	if (gViewLocY >= 0) glfn.glUniform3f(gViewLocY, b.invY[0], b.invY[1], b.invY[2]);
+	if (gViewLocZ >= 0) glfn.glUniform3f(gViewLocZ, b.invZ[0], b.invZ[1], b.invZ[2]);
 	if (gViewLocFwd >= 0) glfn.glUniform3f(gViewLocFwd, camFwd[0], camFwd[1], camFwd[2]);
 	if (gViewLocRight >= 0) glfn.glUniform3f(gViewLocRight, camRight[0], camRight[1], camRight[2]);
 	if (gViewLocUp >= 0) glfn.glUniform3f(gViewLocUp, camUp[0], camUp[1], camUp[2]);
@@ -1674,14 +1764,16 @@ static void renderMarmaladeSkies(char* camera) {
 	// Perform any deferred FBO clears safely inside our saved GL state
 	flushPendingFboClears(prevFbo);
 
+	// Tightly packed uploads: the audio texture here and its copy for a cached view redraw.
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+	glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+
 	// Upload audio texture on unit 0 at most ~125 Hz (FFT itself updates at ~93 Hz)
 	if (gLastAudioUploadTime < 0.0 || (gWallClockSec - gLastAudioUploadTime) >= 0.008) {
 		glfn.glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, gAudioTex);
-		glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-		glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-		glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-		glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 2, GL_LUMINANCE, GL_UNSIGNED_BYTE, gSnap.tex);
 		gLastAudioUploadTime = gWallClockSec;
 	}
