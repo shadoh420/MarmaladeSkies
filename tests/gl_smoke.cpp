@@ -424,8 +424,20 @@ static void checkViewCache(char* camera) {
 	const int& frame = gPairFrame[gActivePair];
 
 	// Compares the corner pixel checkPixel reads, so the whole projection is covered.
+	const SkyView& view = gSkyView[gActivePair];
 	auto look = [&](const float m[9], const char* what) {
 		memcpy(camera + 0x74, m, 9 * sizeof(float));
+		// A redraw takes a few frames; the old picture stays up until it is complete.
+		const int shownBefore = view.front;
+		int frames = 0;
+		do {
+			renderMarmaladeSkies(camera);
+			++frames;
+			require(!view.drawing || view.front == shownBefore, "a partial redraw was shown");
+		} while (view.drawing && frames < 100);
+		require(!view.drawing, "a redraw never finished");
+		if (frame > 1 && view.front != shownBefore)
+			require(frames > 1, "a redraw was not spread over frames");
 		const float s = 8.5f / 128.0f - 1.0f;
 		float d[3], len = 0.0f;
 		for (int i = 0; i < 3; ++i) {
@@ -460,6 +472,33 @@ static void checkViewCache(char* camera) {
 	const float turned[9] = { c, s, 0, -s, c, 0, 0, 0, 1 };
 	look(turned, "cached view after a small turn");
 	require(frame == held, "a small turn redrew the sky before its next update");
+
+	// Strips drawn on later frames must use the time of the redraw's start: no seams.
+	addFixtureShader("test_view_time",
+		"#version 120\n"
+		"varying vec3 vRay; uniform float iTime;\n"
+		"void main() { gl_FragColor = vec4(fract(iTime) + 0.0 * vRay.x, 0.0, 0.0, 1.0); }\n");
+	gShaders.back().useViewCache = true;
+	switchToShader((int)gShaders.size() - 1);
+	gElapsed = 0.75; // the first picture differs, so a pixel the redraw missed shows up
+	renderMarmaladeSkies(camera);
+	gElapsed = 0.25;
+	gPairAccumDt[gActivePair] = 1.0;
+	memcpy(camera + 0x74, views[1], sizeof(views[1]));
+	int strips = 0;
+	do {
+		renderMarmaladeSkies(camera);
+		gElapsed += 0.1;
+		++strips;
+	} while (view.drawing && strips < 100);
+	require(strips > 1, "the timed redraw was not spread over frames");
+	std::vector<unsigned char> cache(view.width * view.height * 4);
+	glfn.glBindFramebuffer(GL_FRAMEBUFFER, view.fbo[view.front]);
+	glReadPixels(0, 0, view.width, view.height, GL_RGBA, GL_UNSIGNED_BYTE, cache.data());
+	requireNoGlError("cached view readback");
+	for (size_t i = 0; i < cache.size(); i += 4)
+		require(abs((int)cache[i] - (int)cache[0]) <= 1, "strips of one redraw used different times");
+	require(abs((int)cache[0] - 64) <= 2, "the redraw did not use its starting time");
 
 	const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 	memcpy(camera + 0x74, identity, sizeof(identity));
