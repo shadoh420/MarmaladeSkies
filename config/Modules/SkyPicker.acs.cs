@@ -4,7 +4,8 @@
 //   up, down      choose a line
 //   left, right   change it; the sky behind the menu changes as you go
 //
-// The arrow keys only belong to the picker while it is open.
+// The arrow keys only belong to the picker while it is open. The keys to open the picker,
+// switch custom skies on or off and step through skies can also be set in Options, under the binds.
 
 $SkyPicker::KeyMod = "alt";
 $SkyPicker::Key = "k";
@@ -121,11 +122,20 @@ function SkyPicker::Loop() {
 function SkyPicker::Open() {
 	if ($SkyPicker::KeysPushed)
 		return;
+	// The terrain menu uses the arrow keys too, so only one is open at a time.
+	if ($TerrainPicker::KeysPushed)
+		TerrainPicker::Close();
 	$SkyPicker::KeysPushed = true;
-	// Until the HUD has been moved and saved once, place it low in the middle of the screen.
-	if ($pref::hudPositions["SkyPicker::Hud"] == "") {
+	// Until the HUD has been moved, place it low in the middle of the screen. Hud.cs saves every HUD's
+	// position whenever the play screen closes, so an unmoved one is saved at the top left corner.
+	%saved = $pref::hudPositions["SkyPicker::Hud"];
+	if (%saved == "" || String::findSubStr(%saved, "0 0||") == 0) {
+		// The HUD places itself from fracPos, a fraction of the space left around it.
 		%size = Control::getExtent("playGui");
-		Control::setPosition("SkyPicker::Hud", floor((getWord(%size, 0) - $SkyPicker::W) / 2), floor(getWord(%size, 1) * 0.68));
+		%y = floor(getWord(%size, 1) * 0.68);
+		%handle = $Hud::Huds["SkyPicker::Hud"];
+		%handle.position = floor((getWord(%size, 0) - $SkyPicker::W) / 2) @ " " @ %y;
+		%handle.fracPos = "0.5 " @ (%y / (getWord(%size, 1) - $SkyPicker::H)) @ " 0";
 	}
 	pushActionMap("skypicker.sae");
 	Control::setVisible("SkyPicker::Hud", true);
@@ -149,6 +159,18 @@ function SkyPicker::Toggle() {
 		echo("SkyPicker: MarmaladeSkies.dll is not loaded.");
 	else
 		SkyPicker::Open();
+}
+
+// For the bind entries: steps through skies and keeps the picker's text in step if it is open.
+function SkyPicker::Step(%by) {
+	if ($MarmaladeSkies::Loaded != "True")
+		return;
+	if (%by > 0)
+		MarmaladeSkies::Next();
+	else
+		MarmaladeSkies::Prev();
+	if ($SkyPicker::KeysPushed)
+		SkyPicker::Draw();
 }
 
 function SkyPicker::onConnected() {
@@ -175,8 +197,8 @@ function SkyPicker::Init() {
 	$SkyPicker::Line = 0;
 	Hud::New::Shaded("SkyPicker::Hud", 0, 0, $SkyPicker::W, $SkyPicker::H, SkyPicker::Wake, SkyPicker::Close);
 	Control::setVisible("SkyPicker::Hud", false);
-	newObject("SkyPicker::Labels", FearGuiFormattedText, 8, 6, 108, $SkyPicker::H - 6);
-	newObject("SkyPicker::Values", FearGuiFormattedText, 118, 6, $SkyPicker::W - 122, $SkyPicker::H - 6);
+	newObject("SkyPicker::Labels", FearGuiFormattedText, 8, 6, 124, $SkyPicker::H - 6);
+	newObject("SkyPicker::Values", FearGuiFormattedText, 134, 6, $SkyPicker::W - 138, $SkyPicker::H - 6);
 	Hud::Add("SkyPicker::Hud", "SkyPicker::Labels");
 	Hud::Add("SkyPicker::Hud", "SkyPicker::Values");
 
@@ -190,6 +212,17 @@ function SkyPicker::Init() {
 	bindCommand(keyboard0, make, "right", TO, "SkyPicker::Change(1);");
 	Event::Attach(eventConnected, SkyPicker::onConnected);
 	Event::Attach(eventLeaveServer, SkyPicker::onLeaveServer);
+}
+
+// Entries in Options > binds, which players can set to any key.
+function SkyPicker::BindInit()
+  after GameBinds::Init {
+	$GameBinds::CurrentMapHandle = GameBinds::GetActionMap2("actionMap.sae");
+	$GameBinds::CurrentMap = "actionMap.sae";
+	GameBinds::addBindCommand("Sky menu", "SkyPicker::Toggle();");
+	GameBinds::addBindCommand("Custom skies on/off", "MarmaladeSkies::Toggle();");
+	GameBinds::addBindCommand("Next sky", "SkyPicker::Step(1);");
+	GameBinds::addBindCommand("Previous sky", "SkyPicker::Step(-1);");
 }
 
 SkyPicker::Init();
